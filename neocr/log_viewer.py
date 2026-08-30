@@ -20,7 +20,7 @@ class LogViewer:
         self._poll_queue()
 
     def _setup_window(self):
-        self.root.title('owocr Log Viewer')
+        self.root.title('neocr Log Viewer')
         icon_path = importlib.resources.files(__name__).joinpath('data', 'icon.png')
         icon = PhotoImage(file=icon_path)
         self.root.iconphoto(True, icon)

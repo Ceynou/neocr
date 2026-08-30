@@ -12,7 +12,7 @@ def str2bool(value):
     else:
         raise argparse.ArgumentTypeError('Boolean value expected.')
 
-parser = argparse.ArgumentParser(prog='owocr', description=textwrap.dedent('''\
+parser = argparse.ArgumentParser(prog='neocr', description=textwrap.dedent('''\
     Runs OCR in the background.
     It can read images copied to the system clipboard or placed in a directory, images sent via a websocket or a Unix domain socket, or directly capture a screen (or a portion of it) or a window.
     Recognized text can be either saved to system clipboard, written to a text/json file or sent via a websocket.
@@ -61,7 +61,7 @@ parser.add_argument('-sl', '--screen_capture_line_recovery', type=str2bool, narg
 parser.add_argument('-sr', '--screen_capture_regex_filter', type=str, default=argparse.SUPPRESS,
                     help='When reading with screen capture or obs, regex to filter unwanted text from the output. Example value: ▶|♥|・ to remove either of those characters.')
 parser.add_argument('-swp', '--screen_capture_wayland_persistence', type=str2bool, nargs='?', const=True, default=argparse.SUPPRESS,
-                    help='When reading with screen capture on Wayland, persist the session when owocr is restarted. Has no effect on other platforms.')
+                    help='When reading with screen capture on Wayland, persist the session when neocr is restarted. Has no effect on other platforms.')
 parser.add_argument('-sc', '--screen_capture_combo', type=str, default=argparse.SUPPRESS,
                     help='When reading with screen capture or obs, combo to wait on for taking a screenshot. If periodic screenshots are also enabled, any screenshot taken this way bypasses the filtering. Example value: <ctrl>+<shift>+s. The list of keys can be found here: https://pynput.readthedocs.io/en/latest/keyboard.html#pynput.keyboard.Key')
 parser.add_argument('-scc', '--coordinate_selector_combo', type=str, default=argparse.SUPPRESS,
@@ -107,7 +107,7 @@ parser.add_argument('--uwu', type=str2bool, nargs='?', const=True, default=argpa
 class Config:
     has_config = False
     downloaded_config = False
-    config_path = os.path.join(os.path.expanduser('~'), '.config', 'owocr_config.ini')
+    config_path = os.path.join(os.path.expanduser('~'), '.config', 'neocr_config.ini')
     __general_config = {}
     __engine_config = {}
     default_config = {
@@ -190,7 +190,7 @@ class Config:
                 config_folder = os.path.join(os.path.expanduser('~'),'.config')
                 if not os.path.isdir(config_folder):
                     os.makedirs(config_folder)
-                urllib.request.urlretrieve('https://github.com/AuroraWright/owocr/raw/master/owocr_config.ini', self.config_path)
+                urllib.request.urlretrieve('https://github.com/AuroraWright/neocr/raw/master/neocr_config.ini', self.config_path)
                 self.downloaded_config = True
             except:
                 pass

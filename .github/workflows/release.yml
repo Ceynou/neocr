@@ -132,9 +132,9 @@ jobs:
           # If the release hasn't been published yet, update it.
           allowUpdates: true
           updateOnlyUnreleased: true
-          # Attach all build artifacts starting with owocr- .
+          # Attach all build artifacts starting with neocr- .
           artifacts: >-
-            dist/*/owocr-*
+            dist/*/neocr-*
           replacesArtifacts: true
   
   publish-pypi-test:
@@ -150,7 +150,7 @@ jobs:
 
     environment:
       name: "pypi-test"
-      url: "https://test.pypi.org/project/owocr/"
+      url: "https://test.pypi.org/project/neocr/"
 
     steps:
       -
@@ -184,7 +184,7 @@ jobs:
 
     environment:
       name: "pypi-prod"
-      url: "https://pypi.org/project/owocr/"
+      url: "https://pypi.org/project/neocr/"
 
     steps:
       -

@@ -193,7 +193,7 @@ class TrayGUI:
 
         self.comm_thread = threading.Thread(target=self.receive_from_main, daemon=True)
         self.comm_thread.start()
-        self.icon = pystrayfix.Icon('owocr', self.stopped_icon, 'owocr', self.setup_menu())
+        self.icon = pystrayfix.Icon('neocr', self.stopped_icon, 'neocr', self.setup_menu())
         self.send_to_main('started')
         self.icon.run()
         self.comm_thread.join()

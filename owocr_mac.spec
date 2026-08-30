@@ -4,12 +4,12 @@ from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 import sys
 import pathlib
 sys.path.insert(0, str(pathlib.Path().absolute()))
-from owocr import __version__, __version_string__
+from neocr import __version__, __version_string__
 
 datas = collect_data_files('rapidocr', include_py_files=False)
 datas += collect_data_files('unidic_lite', include_py_files=False)
 datas += collect_data_files('manga_ocr', include_py_files=True)
-datas += [( 'owocr/data', 'owocr/data' )]
+datas += [( 'neocr/data', 'neocr/data' )]
 datas += [( 'ndlocr_lite/config', 'ndlocr_lite/config' )]
 hiddenimports = collect_submodules('pynputfix')
 hiddenimports += collect_submodules('pystrayfix')
@@ -27,7 +27,7 @@ info_plist = {
 }
 
 a = Analysis(
-    ['owocr/__main__.py'],
+    ['neocr/__main__.py'],
     pathex=[],
     binaries=[],
     datas=datas,
@@ -46,7 +46,7 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name='owocr',
+    name='neocr',
     debug=False,
     bootloader_ignore_signals=False,
     strip=True,
@@ -65,12 +65,12 @@ coll = COLLECT(
     strip=True,
     upx=False,
     upx_exclude=[],
-    name='owocr',
+    name='neocr',
 )
 app = BUNDLE(
     coll,
-    name='owocr.app',
-    icon='owocr/data/icon.png',
-    bundle_identifier='com.aury.owocr',
+    name='neocr.app',
+    icon='neocr/data/icon.png',
+    bundle_identifier='com.aury.neocr',
     info_plist=info_plist,
 )

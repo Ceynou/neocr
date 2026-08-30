@@ -202,7 +202,7 @@ class ConfigGUI:
         self._load_config()
 
     def _setup_window(self):
-        self.root.title('owocr Configuration Editor')
+        self.root.title('neocr Configuration Editor')
         icon_path = importlib.resources.files(__name__).joinpath('data', 'icon.png')
         icon = PhotoImage(file=icon_path)
         self.root.iconphoto(True, icon)
@@ -245,11 +245,11 @@ class ConfigGUI:
                 ('websocket_port', 'int', 'Websocket port'),
                 ('delay_seconds', 'float', 'Check the clipboard/directory every X seconds (ignored on Windows/Wayland)'),
                 ('delete_images', 'bool', 'Delete images from the folder after processing'),
-                ('skip_existing_images', 'bool', 'Ignore images already in the folder when owocr starts'),
-                ('pause_at_startup', 'bool', 'Pause when owocr starts'),
+                ('skip_existing_images', 'bool', 'Ignore images already in the folder when neocr starts'),
+                ('pause_at_startup', 'bool', 'Pause when neocr starts'),
                 ('notifications', 'bool', 'Show OS notifications with the detected text'),
                 ('tray_icon', 'bool', 'Show an OS tray icon to change the engine, pause/unpause,\nchange the screen capture area selection, take a screenshot\nand launch this configuration'),
-                ('show_log_at_startup', 'bool', 'Show the log viewer window when owocr starts'),
+                ('show_log_at_startup', 'bool', 'Show the log viewer window when neocr starts'),
                 ('auto_pause', 'float', 'Automatically pause after X seconds of inactivity (0 to disable)'),
                 ('language', 'dropdown', 'Language code, used for some engines and to cleanup screen capture text', ['ja', 'en', 'zh', 'ko', 'ar', 'ru', 'el', 'he', 'th']),
                 ('output_format', 'dropdown', 'Output format', ['text', 'json']),
@@ -268,7 +268,7 @@ class ConfigGUI:
                 ('screen_capture_frame_stabilization', 'float', 'Wait X seconds until text is stable:\n-1: wait for two frames\n0: disable (faster, only works when text is shown all at once)'),
                 ('screen_capture_line_recovery', 'bool', 'Try to recover lines missed by frame stabilization (can increase glitches)'),
                 ('screen_capture_regex_filter', 'str', 'Regex filter for unwanted text'),
-                ('screen_capture_wayland_persistence', 'bool', 'On Wayland, persist the session when owocr is restarted (ignored on other platforms)'),
+                ('screen_capture_wayland_persistence', 'bool', 'On Wayland, persist the session when neocr is restarted (ignored on other platforms)'),
             ],
             'OBS': [
                 ('obs_host', 'str', 'OBS websocket host'),

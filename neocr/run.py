@@ -2868,7 +2868,7 @@ class OutputResult:
             logger.opt(colors=True).info(f'Text recognized in {processing_time:0.03f}s using <cyan>{engine_name}</>{{}}', log_message)
 
         if notify and self.notifications:
-            notifier.send(title='owocr', message='Text recognized: ' + output_text, urgency=get_notification_urgency())
+            notifier.send(title='neocr', message='Text recognized: ' + output_text, urgency=get_notification_urgency())
 
         self._send_output(img_or_path, output_string)
 
@@ -2890,7 +2890,7 @@ class StateHandlers:
         if auto_pause_handler:
             auto_pause_handler.stop_timer()
         if notify:
-            notifier.send(title='owocr', message=message, urgency=get_notification_urgency())
+            notifier.send(title='neocr', message=message, urgency=get_notification_urgency())
         logger.info(message)
         paused.clear() if paused.is_set() else paused.set()
         if notify_tray and self.tray_enabled:
@@ -2910,7 +2910,7 @@ class StateHandlers:
         if engine_index != old_engine_index:
             new_engine_name = engine_instances[engine_index].readable_name
             if notify:
-                notifier.send(title='owocr', message=f'Switched to {new_engine_name}', urgency=get_notification_urgency())
+                notifier.send(title='neocr', message=f'Switched to {new_engine_name}', urgency=get_notification_urgency())
             if notify_tray and self.tray_enabled:
                 tray_command_queue.put(('update_engine', engine_index))
             logger.opt(colors=True).info(f'Switched to <cyan>{new_engine_name}</>!')
@@ -3037,7 +3037,7 @@ def get_current_version():
 
 def get_latest_version():
     try:
-        with urllib.request.urlopen('https://pypi.org/pypi/owocr/json', timeout=5) as response:
+        with urllib.request.urlopen('https://pypi.org/pypi/neocr/json', timeout=5) as response:
             data = json.load(response)
             return data['info']['version']
     except:
@@ -3099,7 +3099,7 @@ def run():
     logger_level = 'DEBUG' if config.get_general('uwu') else 'INFO'
     logger.configure(handlers=[{'sink': sink, 'format': '<green>{time:HH:mm:ss}</green> | <level>{message}</level>', 'level': logger_level}])
 
-    logger.info(f'Starting owocr version {get_current_version()}')
+    logger.info(f'Starting neocr version {get_current_version()}')
     load_not_essential_libraries()
     logger.info(f'Latest available version: {get_latest_version()}')
     if config.has_config:
@@ -3193,7 +3193,7 @@ def run():
     if 'unixsocket' in (read_from, read_from_secondary):
         if sys.platform == 'win32':
             exit_with_error('"unixsocket" is not currently supported on Windows')
-        socket_path = Path('/tmp/owocr.sock')
+        socket_path = Path('/tmp/neocr.sock')
         if socket_path.exists():
             try:
                 test_socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -3324,7 +3324,7 @@ def run():
         key_combo_listener.start()
 
     if sys.platform == 'win32':
-        event_name = 'owocr_running'
+        event_name = 'neocr_running'
         running_event_handle = ctypes.windll.kernel32.CreateEventW(None, True, True, event_name)
         last_error = ctypes.windll.kernel32.GetLastError()
         if last_error:
@@ -3335,7 +3335,7 @@ def run():
             elif not running_event_handle:
                 logger.warning(f'Failed to create {event_name} event. Error code: {last_error}')
     else:
-        lock_file = '/tmp/owocr.lock'
+        lock_file = '/tmp/neocr.lock'
         try:
             lock_fd = os.open(lock_file, os.O_CREAT | os.O_WRONLY)
             try:

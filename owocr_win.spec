@@ -13,12 +13,12 @@ from PyInstaller.utils.win32.versioninfo import (
 import sys
 import pathlib
 sys.path.insert(0, str(pathlib.Path().absolute()))
-from owocr import __version__, __version_string__
+from neocr import __version__, __version_string__
 
 datas = collect_data_files('rapidocr', include_py_files=False)
 datas += collect_data_files('unidic_lite', include_py_files=False)
 datas += collect_data_files('manga_ocr', include_py_files=True)
-datas += [( 'owocr/data', 'owocr/data' )]
+datas += [( 'neocr/data', 'neocr/data' )]
 datas += [( 'ndlocr_lite/config', 'ndlocr_lite/config' )]
 hiddenimports = collect_submodules('pynputfix')
 hiddenimports += collect_submodules('pystrayfix')
@@ -41,12 +41,12 @@ version_info = VSVersionInfo(
                 StringTable(
                     '040904B0',
                     [
-                        StringStruct('Comments', 'owocr'),
+                        StringStruct('Comments', 'neocr'),
                         StringStruct('CompanyName', '©2026 Aurora Wright and contributors'),
-                        StringStruct('FileDescription', 'owocr'),
+                        StringStruct('FileDescription', 'neocr'),
                         StringStruct('FileVersion', __version_string__),
                         StringStruct('LegalCopyright', '©2026 Aurora Wright and contributors'),
-                        StringStruct('ProductName', 'owocr'),
+                        StringStruct('ProductName', 'neocr'),
                         StringStruct('ProductVersion', __version_string__),
                     ],
                 )
@@ -57,7 +57,7 @@ version_info = VSVersionInfo(
 )
 
 a = Analysis(
-    ['owocr/__main__.py'],
+    ['neocr/__main__.py'],
     pathex=[],
     binaries=[],
     datas=datas,
@@ -76,7 +76,7 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name='owocr',
+    name='neocr',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -87,7 +87,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon='owocr/data/icon.png',
+    icon='neocr/data/icon.png',
     version=version_info,
     contents_directory='data',
 )
@@ -98,5 +98,5 @@ coll = COLLECT(
     strip=False,
     upx=False,
     upx_exclude=[],
-    name='owocr',
+    name='neocr',
 )

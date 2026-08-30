@@ -22,7 +22,7 @@ screencast_lock = threading.Lock()
 
 class ScreenCastManager:
     def __init__(self):
-        self.token_file_path = Path.home() / '.cache' / '.owocr_screencapture_token'
+        self.token_file_path = Path.home() / '.cache' / '.neocr_screencapture_token'
         self.screen_cast_iface = 'org.freedesktop.portal.ScreenCast'
         self.frame_lock = threading.Lock()
         self.selected_event = threading.Event()

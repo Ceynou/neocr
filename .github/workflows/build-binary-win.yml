@@ -78,14 +78,14 @@ jobs:
       -
         name: "Build binary"
         run: |-
-          pyinstaller ./owocr_win.spec
+          pyinstaller ./neocr_win.spec
       -
         name: "Create zip"
         shell: pwsh
         run: |-
           mv dist zip
           New-Item -ItemType Directory -Path dist
-          Compress-Archive -Path zip/owocr -DestinationPath dist/owocr-${{ inputs.name }}.zip
+          Compress-Archive -Path zip/neocr -DestinationPath dist/neocr-${{ inputs.name }}.zip
       - 
         # https://github.com/actions/upload-artifact/releases/tag/v6.0.0
         id: upload
@@ -93,7 +93,7 @@ jobs:
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: &artifact_name "${{ inputs.name }}"
-          path: dist/owocr-${{ inputs.name }}.zip
+          path: dist/neocr-${{ inputs.name }}.zip
       
     outputs:
       artifact-name: *artifact_name

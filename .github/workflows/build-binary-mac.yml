@@ -128,7 +128,7 @@ jobs:
         name: "Build binary"
         run: |-
           source venv/bin/activate
-          pyinstaller ./owocr_mac.spec
+          pyinstaller ./neocr_mac.spec
       -
         id: generate
         name: "Generate secure keychain password"
@@ -175,15 +175,15 @@ jobs:
           APPLE_CERTIFICATE_NAME: "${{ secrets.apple-certificate-name }}"
         if: ${{ steps.import-codesign.outcome == 'success' }}
         run: |-
-          /usr/bin/codesign --force --timestamp --deep --verbose --options runtime --entitlements entitlements.plist --sign "$APPLE_CERTIFICATE_NAME" dist/owocr.app
+          /usr/bin/codesign --force --timestamp --deep --verbose --options runtime --entitlements entitlements.plist --sign "$APPLE_CERTIFICATE_NAME" dist/neocr.app
       -
         name: "Create disk image"
         run: |-
           mkdir -p dist/dmg_contents
-          mv dist/owocr.app dist/dmg_contents/
+          mv dist/neocr.app dist/dmg_contents/
           ln -s /Applications dist/dmg_contents/Applications
           i=0
-          until hdiutil create -volname "owocr" -srcfolder dist/dmg_contents -ov -format ULMO dist/owocr-${{ inputs.name }}.dmg
+          until hdiutil create -volname "neocr" -srcfolder dist/dmg_contents -ov -format ULMO dist/neocr-${{ inputs.name }}.dmg
           do
             if [ $i -eq 10 ]; then exit 1; fi
             i=$((i+1))
@@ -197,14 +197,14 @@ jobs:
           APPLE_CERTIFICATE_NAME: "${{ secrets.apple-certificate-name }}"
         if: ${{ steps.import-codesign.outcome == 'success' && steps.codesign-app.outcome == 'success' }}
         run: |-
-          /usr/bin/codesign --force --timestamp --verbose --sign "$APPLE_CERTIFICATE_NAME" dist/owocr-${{ inputs.name }}.dmg
+          /usr/bin/codesign --force --timestamp --verbose --sign "$APPLE_CERTIFICATE_NAME" dist/neocr-${{ inputs.name }}.dmg
       -
         id: notarize-dmg
         name: "Notarize disk image"
         if: ${{ steps.import-notarization.outcome == 'success' && steps.codesign-dmg.outcome == 'success' }}
         run: |-
-          xcrun notarytool submit dist/owocr-${{ inputs.name }}.dmg --keychain-profile "notarytool-profile" --wait
-          xcrun stapler staple dist/owocr-${{ inputs.name }}.dmg
+          xcrun notarytool submit dist/neocr-${{ inputs.name }}.dmg --keychain-profile "notarytool-profile" --wait
+          xcrun stapler staple dist/neocr-${{ inputs.name }}.dmg
       - 
         # https://github.com/actions/upload-artifact/releases/tag/v6.0.0
         id: upload
@@ -212,7 +212,7 @@ jobs:
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: &artifact_name "${{ inputs.name }}"
-          path: dist/owocr-${{ inputs.name }}.dmg
+          path: dist/neocr-${{ inputs.name }}.dmg
     
     outputs:
       artifact-name: *artifact_name

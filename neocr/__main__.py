@@ -20,7 +20,7 @@ def main():
         os.environ['PYTORCH_ENABLE_MPS_FALLBACK'] = '1'
     elif sys.platform == 'win32':
         os.environ['HF_HUB_DISABLE_SYMLINKS_WARNING'] = '1'
-    from owocr.run import run
+    from neocr.run import run
     run()
 
 if __name__ == '__main__':

@@ -1,0 +1,189 @@
+"""
+DISABLED: requires downloading the facebook/dinov2-base vision encoder (~330MB) on
+first use. Rename back to baberu.py once the weights are available locally.
+Baberu OCR — multilingual manga bubble reader (ja/zh/en).
+
+~115M VLM: DINOv2 vision encoder + projector + 6-layer GQA character
+decoder. Reads whole bubble/region crops (vertical or horizontal) in one
+pass. Custom code loaded directly from the model repository snapshot
+(no auto_map registration upstream).
+
+Reference: https://huggingface.co/genshiai-daichi/baberu-ocr (Apache-2.0)
+"""
+DISABLED: requires downloading the facebook/dinov2-base vision encoder (~330MB) on
+first use. Rename back to baberu.py once the weights are available locally.
+
+import sys
+import unicodedata
+from pathlib import Path
+from typing import List, Optional, Set, Union
+
+from loguru import logger
+from PIL import Image
+
+from ...engines.models import ModelFamily, ModelSpec, device_preference
+from ...pipeline.base import BaseRecognizer
+from ...pipeline.data_types import DetectionData, EngineCapabilities, OcrTextResult, RecognitionData
+
+BABERU_FAMILY = ModelFamily(
+    name='baberu',
+    specs=[
+        ModelSpec(filename='model.safetensors', repo_id='genshiai-daichi/baberu-ocr'),
+    ],
+)
+
+
+def _build_content_ids(tok) -> Set[int]:
+    def is_content(ch: str) -> bool:
+        if not ch or len(ch) != 1 or ch in 'ーｰ〜~':
+            return False
+        return unicodedata.category(ch)[0] in 'LN'
+
+    n = getattr(tok, 'vocab_size', None) or len(tok)
+    return {i for i in range(n) if is_content(tok.decode([i], skip_special_tokens=False))}
+
+
+class BaberuRecognizer(BaseRecognizer):
+    name = 'baberu'
+    readable_name = 'Baberu OCR'
+    key = 'R'
+    config_entry = 'baberu'
+    local = True
+    languages = ['ja', 'zh', 'en']
+    threading_support = True
+    requirements = ['torch', 'transformers', 'safetensors']
+    model_url = 'https://huggingface.co/genshiai-daichi/baberu-ocr'
+    capabilities = EngineCapabilities(
+        symbols=False,
+        symbol_bounding_boxes=False,
+        words=False,
+        word_bounding_boxes=False,
+        lines=True,
+        line_bounding_boxes=False,
+        paragraphs=False,
+        paragraph_bounding_boxes=False,
+        masks=False,
+        classes=False,
+        detection_confidence=False,
+        recognition_confidence=False,
+    )
+
+    def __init__(self, config: Optional[dict] = None):
+        config = config or {}
+        try:
+            import torch
+            from transformers import AutoImageProcessor, LogitsProcessor, LogitsProcessorList
+            from huggingface_hub import snapshot_download
+            from safetensors.torch import load_file as load_safetensors
+        except ImportError:
+            logger.warning('torch/transformers/safetensors not available, Baberu OCR will not work!')
+            return
+
+        repo_id = config.get('repo_id', BABERU_FAMILY.default().repo_id)
+        self.device = device_preference(config)
+        dtype = torch.bfloat16 if self.device == 'cuda' else torch.float32
+        logger.info(f'Loading Baberu OCR model, using device {self.device}')
+
+        try:
+            model_dir = Path(snapshot_download(repo_id))
+            # custom code (config/model/tokenizer) lives at the repo root
+            sys.path.insert(0, str(model_dir))
+            from configuration_baberu import BaberuOCRConfig
+            from modeling_baberu import BaberuOCRModel
+            from tokenization_baberu import BaberuTokenizer
+            sys.path.pop(0)
+
+            vision_model = config.get('vision_model', 'facebook/dinov2-base')
+            baberu_config = BaberuOCRConfig.from_pretrained(str(model_dir))
+            self.model = BaberuOCRModel(baberu_config)
+            self.model.load_state_dict(load_safetensors(model_dir / 'model.safetensors'), strict=False)
+            self.model.to(device=self.device, dtype=dtype).eval()
+            tok_dir = model_dir / 'tokenizer'
+            self.tok = BaberuTokenizer.from_pretrained(str(tok_dir) if tok_dir.exists() else str(model_dir))
+            self.image_processor = AutoImageProcessor.from_pretrained(
+                vision_model, do_center_crop=False, size={'height': 224, 'width': 224}, crop_size=None)
+        except Exception as e:
+            if str(model_dir) in sys.path:
+                sys.path.remove(str(model_dir))
+            logger.warning(f'Could not load Baberu OCR model: {e}')
+            return
+        self._torch = torch
+        self._logits_processor_cls = CapContentRun
+        self._logits_processor_list = LogitsProcessorList
+        self._content_ids = _build_content_ids(self.tok)
+
+        self.max_new_tokens = int(config.get('max_new_tokens', 128))
+        self.repetition_penalty = float(config.get('repetition_penalty', 1.2))
+        self.max_content_run = int(config.get('max_content_run', 12))
+
+        self.available = True
+        self.log_capabilities()
+        logger.info(f'{self.readable_name} ready')
+
+    def _read_crop(self, img: Image.Image) -> str:
+        from transformers import LogitsProcessorList
+
+        img = img.convert('RGB')
+        pixel_values = self.image_processor(img, return_tensors='pt')['pixel_values'].to(self.device)
+        input_ids = self._torch.tensor([[self.tok.bos_token_id]], device=self.device)
+        processors = LogitsProcessorList()
+        if self.max_content_run:
+            processors.append(CapContentRun(self._content_ids, self.max_content_run))
+        with self._torch.inference_mode():
+            output_ids = self.model.generate(
+                input_ids=input_ids,
+                pixel_values=pixel_values,
+                max_new_tokens=self.max_new_tokens,
+                do_sample=False,
+                repetition_penalty=self.repetition_penalty,
+                logits_processor=processors,
+                eos_token_id=self.tok.eos_token_id,
+                pad_token_id=self.tok.pad_token_id,
+                bos_token_id=self.tok.bos_token_id,
+                use_cache=True,
+            )
+        pred_ids = output_ids[0, input_ids.shape[1]:].detach().cpu().tolist()
+        return self.tok.decode(pred_ids, skip_special_tokens=True)
+
+    def recognize_texts(self, image, crops, detections: Optional[List[DetectionData]] = None) -> OcrTextResult:
+        results = []
+        for i, crop in enumerate(crops):
+            detection = detections[i] if detections and i < len(detections) else None
+            try:
+                text = self._read_crop(crop)
+            except Exception as e:
+                logger.warning(f'Baberu OCR failed on crop {i}: {e}')
+                text = ''
+            results.append(RecognitionData(
+                text=text,
+                is_vertical=(detection.is_vertical if detection is not None and detection.is_vertical is not None else None),
+            ))
+        return OcrTextResult(results=results)
+
+
+class CapContentRun:
+    """
+    Logits processor capping runs of identical content characters
+    (letters/numbers, excluding long-vowel marks) at `max_run`; symbols and
+    punctuation repeat freely. Derived from the upstream reference
+    implementation (Apache-2.0).
+    """
+
+    def __init__(self, content_ids: Set[int], max_run: int = 12):
+        self.content_ids = content_ids
+        self.max_run = max_run
+
+    def __call__(self, input_ids, scores):
+        import torch  # noqa: F401 - scores are torch tensors
+        for b in range(input_ids.shape[0]):
+            t = int(input_ids[b, -1])
+            if t in self.content_ids:
+                run, j = 0, input_ids.shape[1] - 1
+                while j >= 0 and int(input_ids[b, j]) == t:
+                    run += 1
+                    j -= 1
+                    if run >= self.max_run:
+                        break
+                if run >= self.max_run:
+                    scores[b, t] = float('-inf')
+        return scores

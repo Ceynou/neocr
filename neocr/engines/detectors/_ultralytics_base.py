@@ -1,0 +1,70 @@
+"""
+Shared helpers for ultralytics-based detector engines (YOLO family).
+Kept private (underscore prefix) so the registry does not scan it.
+"""
+
+from typing import List, Optional
+
+from loguru import logger
+from PIL import Image
+
+from ...pipeline.data_types import DetectionData, ImageProperties, OcrDetectionResult
+from ...pipeline.utils import input_to_pil_image, rectangle_to_bounding_box
+
+
+class UltralyticsDetectorMixin:
+    """Common detect_bboxes implementation for engines wrapping `ultralytics.YOLO`."""
+
+    def _load_yolo(self, model_path, config):
+        from ultralytics import YOLO
+        device = config.get('device', 'cpu')
+        if config.get('force_cpu', False):
+            device = 'cpu'
+        self.yolo = YOLO(str(model_path))
+        self.device = device
+        self.imgsz = int(config.get('imgsz', 1024))
+        self.conf_threshold = float(config.get('conf_threshold', 0.25))
+
+    def detect_bboxes(self, image) -> OcrDetectionResult:
+        img, is_path = input_to_pil_image(image)
+        if not img:
+            return OcrDetectionResult(image_properties=ImageProperties(0, 0), detections=[])
+        try:
+            return self._detect(img)
+        finally:
+            if is_path:
+                img.close()
+
+    def _detect(self, img: Image.Image) -> OcrDetectionResult:
+        w, h = img.size
+        results = self.yolo.predict(
+            source=img.convert('RGB'),
+            imgsz=self.imgsz,
+            conf=self.conf_threshold,
+            device=self.device,
+            verbose=False,
+        )
+        detections: List[DetectionData] = []
+        for result in results:
+            names = result.names
+            boxes = result.boxes
+            for xyxy, conf, cls in zip(boxes.xyxy.cpu().numpy(), boxes.conf.cpu().numpy(), boxes.cls.cpu().numpy()):
+                x1, y1, x2, y2 = xyxy
+                x1, y1 = max(0, x1), max(0, y1)
+                x2, y2 = min(w, x2), min(h, y2)
+                if x2 <= x1 or y2 <= y1:
+                    continue
+                class_index = int(cls)
+                class_label = names.get(class_index, str(class_index)) if isinstance(names, dict) else str(class_index)
+                detections.append(DetectionData(
+                    bounding_box=rectangle_to_bounding_box(x1, y1, x2, y2, w, h),
+                    polygon=[[float(x1), float(y1)], [float(x2), float(y1)], [float(x2), float(y2)], [float(x1), float(y2)]],
+                    class_label=class_label,
+                    class_index=class_index,
+                    confidence=float(conf),
+                    is_vertical=(y2 - y1) > (x2 - x1),
+                ))
+        return OcrDetectionResult(
+            image_properties=ImageProperties(width=w, height=h),
+            detections=detections,
+        )

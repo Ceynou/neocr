@@ -17,6 +17,8 @@ from typing import List, Optional
 
 import numpy as np
 from PIL import Image
+import pillow_jxl
+import pillow_avif
 from loguru import logger
 import curl_cffi
 

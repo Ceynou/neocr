@@ -1,0 +1,221 @@
+"""
+Model weight management for engines.
+
+Handles fetching model files from the HuggingFace Hub (honoring the shared
+HF cache) or from direct URLs, with support for multiple variants
+(safetensors, onnx, tflite, pt, ...) and sizes. Engines describe their
+models declaratively with `ModelSpec`s and resolve them to local paths at
+init time; first use downloads automatically.
+"""
+
+import os
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, List, Optional
+
+from loguru import logger
+
+DEFAULT_MODEL_CACHE = Path.home() / '.cache' / 'neocr' / 'models'
+
+
+@dataclass
+class ModelSpec:
+    """A single downloadable model file."""
+    filename: str
+    # HuggingFace repository, e.g. "kha-white/manga-ocr-base"
+    repo_id: Optional[str] = None
+    # Direct URL alternative (e.g. GitHub release asset)
+    url: Optional[str] = None
+    # Human readable variant label (e.g. "onnx", "tflite-int8", "yolo12s")
+    variant: str = ''
+    # Size label for models shipped in multiple sizes
+    size: str = ''
+    # Optional revision/commit for HF repos
+    revision: Optional[str] = None
+
+    @property
+    def label(self) -> str:
+        parts = [self.size, self.variant] if self.size and self.variant else [self.size or self.variant]
+        return ' '.join(p for p in parts if p) or self.filename
+
+
+@dataclass
+class ModelFamily:
+    """
+    A named family of model files (one engine can own several), e.g. all
+    size variants of AnimeText_yolo or all onnx/tflite exports of a
+    detector.
+    """
+    name: str
+    specs: List[ModelSpec] = field(default_factory=list)
+
+    def default(self) -> ModelSpec:
+        return self.specs[0]
+
+    def by_variant(self, variant: str) -> Optional[ModelSpec]:
+        for spec in self.specs:
+            if spec.variant == variant:
+                return spec
+        return None
+
+    def by_size(self, size: str) -> Optional[ModelSpec]:
+        for spec in self.specs:
+            if spec.size == size:
+                return spec
+        return None
+
+    def variants(self) -> List[str]:
+        return [s.variant for s in self.specs if s.variant]
+
+    def sizes(self) -> List[str]:
+        return [s.size for s in self.specs if s.size]
+
+
+def _download_direct(url: str, destination: Path):
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    logger.info(f'Downloading model from {url} to {destination}')
+    tmp = destination.with_suffix(destination.suffix + '.part')
+    try:
+        urllib.request.urlretrieve(url, str(tmp))
+        tmp.rename(destination)
+    except Exception as e:
+        if tmp.exists():
+            tmp.unlink()
+        raise e
+
+
+def _hf_download(spec: ModelSpec) -> Path:
+    from huggingface_hub import hf_hub_download
+    kwargs = {'repo_id': spec.repo_id, 'filename': spec.filename}
+    if spec.revision:
+        kwargs['revision'] = spec.revision
+    path = hf_hub_download(**kwargs)
+    return Path(path)
+
+
+def resolve_model(spec: ModelSpec, engine_name: str = '', cache_dir: Optional[Path] = None) -> Path:
+    """
+    Resolve a ModelSpec to a local file path, downloading on first use.
+
+    Order: HuggingFace hub cache/download when repo_id is set (the standard
+    HF cache under ~/.cache/huggingface is shared and reused), otherwise a
+    direct URL download into the neocr model cache.
+    """
+    if spec.repo_id:
+        try:
+            return _hf_download(spec)
+        except ImportError:
+            logger.warning('huggingface_hub not available, falling back to direct URL if provided')
+        except Exception as e:
+            if not spec.url:
+                raise e
+            logger.warning(f'HuggingFace download failed ({e}), trying direct URL')
+
+    if spec.url:
+        base = Path(cache_dir) if cache_dir else DEFAULT_MODEL_CACHE
+        destination = base / (engine_name or 'shared') / spec.filename
+        if not destination.exists():
+            _download_direct(spec.url, destination)
+        return destination
+
+    raise ValueError(f'ModelSpec needs a repo_id or url: {spec}')
+
+
+def resolve_family(family: ModelFamily, engine_name: str, config: Optional[Dict] = None, cache_dir: Optional[Path] = None) -> Path:
+    """
+    Resolve a ModelFamily using per-engine config overrides.
+
+    Supported config keys: `variant`, `size`, `model_file` (explicit local
+    path override, skipping downloads entirely).
+    """
+    config = config or {}
+    explicit = config.get('model_path')
+    if explicit:
+        path = Path(explicit)
+        if path.exists():
+            return path
+        logger.warning(f'Configured model_path does not exist: {path}, falling back to automatic resolution')
+
+    variant = config.get('variant')
+    size = config.get('size')
+
+    spec = None
+    if variant:
+        spec = family.by_variant(variant)
+        if spec is None:
+            raise ValueError(f'Unknown variant "{variant}" for {engine_name}, available: {family.variants()}')
+    elif size:
+        spec = family.by_size(size)
+        if spec is None:
+            raise ValueError(f'Unknown size "{size}" for {engine_name}, available: {family.sizes()}')
+    if spec is None:
+        spec = family.default()
+
+    return resolve_model(spec, engine_name=engine_name, cache_dir=cache_dir)
+
+
+def resolve_with_legacy_dir(family: ModelFamily, engine_name: str, config: Optional[Dict] = None, legacy_dir: Optional[Path] = None, cache_dir: Optional[Path] = None) -> Path:
+    """
+    Like resolve_family, but first checks a legacy directory for the model
+    file (e.g. ~/.config/ndlocr_lite for models downloaded by a previous
+    neocr version) to avoid re-downloading.
+    """
+    config = config or {}
+    spec = family.default()
+    variant = config.get('variant')
+    if variant:
+        by_variant = family.by_variant(variant)
+        if by_variant is not None:
+            spec = by_variant
+
+    if legacy_dir and spec.filename:
+        legacy_candidate = Path(legacy_dir) / spec.filename
+        if legacy_candidate.exists():
+            return legacy_candidate
+
+    return resolve_family(family, engine_name=engine_name, config=config, cache_dir=cache_dir)
+
+
+def log_model_resolved(engine_name: str, label: str, path: Path):
+    try:
+        size_mb = path.stat().st_size / (1024 * 1024)
+        logger.info(f'{engine_name}: using model {label} ({size_mb:.1f} MB) from {path}')
+    except OSError:
+        logger.info(f'{engine_name}: using model {label} from {path}')
+
+
+def ensure_dir(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def device_preference(config: Optional[Dict] = None, force_cpu_key: str = 'force_cpu') -> str:
+    """
+    Pick the best available torch device, honoring a `force_cpu` config
+    flag. Returns 'cuda', 'mps' or 'cpu'. Import of torch is lazy.
+    """
+    config = config or {}
+    if config.get(force_cpu_key, False):
+        return 'cpu'
+    try:
+        import torch
+    except ImportError:
+        return 'cpu'
+    if torch.cuda.is_available():
+        return 'cuda'
+    if hasattr(torch.backends, 'mps') and torch.backends.mps.is_available():
+        return 'mps'
+    return 'cpu'
+
+
+def onnx_providers(config: Optional[Dict] = None) -> List[str]:
+    """Build an onnxruntime provider list from a config (device: cuda/cpu)."""
+    config = config or {}
+    try:
+        import onnxruntime as ort
+    except ImportError:
+        return []
+    if config.get('device') == 'cuda':
+        return ['CUDAExecutionProvider', 'CPUExecutionProvider']
+    return ['CPUExecutionProvider']

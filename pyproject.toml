@@ -63,6 +63,73 @@ faster-png = [
     "fpng-py-fix"
 ]
 
+# In-housed engines (previously external dependencies)
+manga-ocr = [
+    "torch",
+    "transformers>=4.46,<5",
+    "jaconv",
+    "fugashi",
+    "unidic-lite"
+]
+
+manga-ocr-tflite = [
+    "tflite-runtime; platform_system != 'Windows'",
+    "tensorflow; platform_system == 'Windows'",
+    "jaconv"
+]
+
+ctd = [
+    "torch",
+    "torchvision",
+    "scipy",
+    "pyclipper",
+    "shapely",
+    "opencv-python-headless"
+]
+
+meiki = [
+    "onnxruntime"
+]
+
+ndl = [
+    "onnxruntime",
+    "pyyaml",
+    "lxml",
+    "networkx",
+    "tqdm"
+]
+
+# New engine families
+hayai = [
+    "torch",
+    "transformers>=4.46,<5"
+]
+
+baberu = [
+    "torch",
+    "transformers>=4.46,<5",
+    "safetensors"
+]
+
+yomitoku = [
+    "torch",
+    "torchvision",
+    "timm",
+    "omegaconf",
+    "opencv-python-headless",
+    "pyclipper",
+    "shapely"
+]
+
+detect-ultralytics = [
+    "ultralytics"
+]
+
+koharu = [
+    "rfdetr",
+    "safetensors"
+]
+
 easyocr = [
     "easyocr"
 ]
@@ -70,21 +137,6 @@ easyocr = [
 rapidocr = [
     "rapidocr>=3.4.0",
     "onnxruntime"
-]
-
-meikiocr = [
-    "meikiocr>=0.3.2"
-]
-
-mangaocr = [
-    "manga-ocr",
-    "setuptools<80",
-    "scipy",
-    "pyclipper",
-    "torchvision",
-    "torch-summary",
-    "opencv-python-headless",
-    "shapely"
 ]
 
 winocr = [
@@ -111,15 +163,6 @@ azure = [
     "azure-ai-documentintelligence"
 ]
 
-ndlocrlite = [
-    "lxml",
-    "onnxruntime",
-    "pyyaml",
-    "networkx",
-    "tqdm",
-    "opencv-python-headless"
-]
-
 [dependency-groups]
 binary = [
     "pyinstaller",
@@ -143,9 +186,13 @@ include-package-data = true
 version = {attr = "neocr.__version__"}
 
 [tool.setuptools.packages.find]
-include = ["neocr*", "comic_text_detector*", "ndlocr_lite*"]
+include = ["neocr*"]
 
 [tool.setuptools.package-data]
-neocr = ["data/*"]
-comic_text_detector = ["LICENSE"]
-ndlocr_lite = ["LICENCE", "LICENCE_DEPENDENCEIES", "config/*.yaml"]
+neocr = [
+    "data/*",
+    "engines/_data/*",
+    "engines/_vendor/comic_text_detector/LICENSE",
+    "engines/_vendor/ndlocr_lite/LICENCE",
+    "engines/_vendor/yomitoku/resource/*",
+]

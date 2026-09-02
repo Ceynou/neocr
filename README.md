@@ -83,14 +83,33 @@ Then launch neocr with: `PYNPUT_BACKEND_KEYBOARD=uinput neocr -r screencapture` 
 
 ## Supported engines
 
+neocr 2.0 introduces a modular architecture: **any text detector can be paired with any text recognizer** (`--detector ctd --recognizer manga_ocr`), or a **unified engine** can run the whole pipeline in a single pass (`--engine glens`). Run `neocr --list-engines` to see every engine with its capabilities (words, lines, symbols, masks, classes, confidence), languages and platform support. Models download automatically on first use, and their sources (HuggingFace repositories or direct URLs) and variants (safetensors/onnx/tflite, sizes) can be overridden per engine in the config file.
+
 ### Local
 - Chrome Screen AI - **Recommended** - Possibly the best local engine to date. Setup will be done automatically, but you can also manually download the zip for your operating system from [this link](https://chrome-infra-packages.appspot.com/p/chromium/third_party/screen-ai) and extract it to the `C:/Users/yourusername/.config/screen_ai` folder (Windows) or the `~/.config/screen_ai` folder (macOS/Linux). → Terminal: install with `pip install "neocr[screenai]"`, key: `j`
 - OneOCR - **Windows 10/11 only - Recommended** - One of the best local engines to date. On Windows 11, setup will be done automatically if you have Snipping Tool from the Microsoft Store (it's installed by default). On Windows 10 you need to copy 3 system files from Windows 11 to use it, refer to the readme [here](https://github.com/AuroraWright/oneocr). It can also be used by installing oneocr on a Windows virtual machine and running the server there (`oneocr_serve`) and specifying the IP address of the Windows VM/machine in the config file. → Terminal: install with `pip install "neocr[oneocr]"`, key: `z`
 - Apple Live Text (VisionKit framework) - **macOS only - Recommended** - One of the best local engines to date. It should be the same as Vision except that in Sonoma Apple added vertical text reading. → Terminal key: `d`
 - Apple Vision framework - **macOS only** - Older version of Live Text. → Terminal key: `a`
-- [meikiocr](https://github.com/rtr46/meikiocr) - **Recommended** - Comparable to OneOCR in accuracy and CPU latency. It's limited to 64 text lines and 48 characters per line. → Terminal: install with `pip install "neocr[meikiocr]"`, if you have a Nvidia GPU you can do `pip uninstall onnxruntime && pip install onnxruntime-gpu` which makes it the fastest OCR available. Key: `k`
-- [NDLOCR-Lite](https://github.com/ndl-lab/ndlocr-lite) - An engine from the Japanese National Diet Library's Lab, mostly suited to documents and book scans. → Terminal: install with `pip install "neocr[ndlocrlite]"`, Key: `h`
-- [Manga OCR](https://github.com/kha-white/manga-ocr) (with optional [comic-text-detector](https://github.com/dmMaze/comic-text-detector) as segmenter) → Terminal: install with `pip install "neocr[mangaocr]"`, keys: `m` (regular, ideal for small text areas), `n` (segmented, ideal for manga panels/larger images with multiple text areas)
+- NDLOCR-Lite - An engine from the Japanese National Diet Library's Lab, mostly suited to documents and book scans, with XML-based reading order. → Terminal: install with `pip install "neocr[ndl]"`, key: `h`
+
+### Local detectors (pair with any recognizer)
+- [Comic Text Detector](https://github.com/kha-white/comic-text-detector) (`ctd`) - **Recommended for manga** - Block/line detection with text masks and mokuro-style line rectification; pair it with Manga OCR to reproduce the classic segmented pipeline. → install with `pip install "neocr[ctd]"`
+- [meiki.text.detect](https://huggingface.co/rtr46/meiki.text.detect.v0) (`meiki`) - Low-latency text detection tuned for Japanese video games. → install with `pip install "neocr[meiki]"`
+- [manga-text-detector-v0](https://huggingface.co/lordtrilink/manga-text-detector-v0) (`lordtrilink`) - One box per text region for manga pages (pt/ONNX/TFLite variants). → install with `pip install "neocr[detect-ultralytics]"`
+- [AnimeText_yolo](https://huggingface.co/deepghs/AnimeText_yolo) (`animetext`) - YOLO12 text-block detectors, five sizes (n/s/m/l/x). → install with `pip install "neocr[detect-ultralytics]"`
+- [YomiToku DBNet](https://huggingface.co/KotaroKinoshita/yomitoku-text-detector-dbnet-open-beta) (`yomitoku_dbnet`) - Scene text detection for Japanese documents. → install with `pip install "neocr[yomitoku]"`
+- NDL DEIM (`ndl_deim`) - The NDLOCR-Lite detector, with 17 layout classes and character-count hints for the cascade recognizer. → install with `pip install "neocr[ndl]"`
+- [KoharuLayout](https://huggingface.co/mayocream/koharu-layout-rfdetr-seg-2xl-1152) (`koharu`) - Manga layout analysis with instance masks (text/onomatopoeia/bubble/panel). → install with `pip install "neocr[koharu]"`
+
+### Local recognizers (pair with any detector)
+- [Manga OCR](https://github.com/kha-white/manga-ocr) (`manga_ocr`) - **Recommended for Japanese** - Now in-housed (no external dependency). → install with `pip install "neocr[manga-ocr]"`
+- [Hayai OCR v2](https://huggingface.co/JustANormalTinkerer/hayai-ocr-v2) (`hayai`) - Fast multilingual (ja/zh/ko/en) crop reader that handles vertical text without rotation. → install with `pip install "neocr[hayai]"`
+- meiki.text.recognition (`meiki`) - Character-level recognition with bounding boxes; vertical model included. → install with `pip install "neocr[meiki]"`
+- NDL PARSEQ (`ndl_parseq`) - The NDLOCR-Lite cascade recognizer (30/50/100 character models). → install with `pip install "neocr[ndl]"`
+- [YomiToku PARSeq](https://huggingface.co/KotaroKinoshita/yomitoku-text-recognizer-parseq-open-beta) (`yomitoku_parseq`) - Scene text line recognition. → install with `pip install "neocr[yomitoku]"`
+- Manga OCR TFLite (`manga_ocr_tflite`) - Quantized KV-cached on-device variant of Manga OCR. → install with `pip install "neocr[manga-ocr-tflite]"`
+
+### Local unified (other)
 - WinRT OCR: **Windows 10/11 only** - It can also be used by installing winocr on a Windows virtual machine and running the server there (`winocr_serve`) and specifying the IP address of the Windows VM/machine in the config file. → Terminal: install with `pip install "neocr[winocr]"`, key: `w`
 - [EasyOCR](https://github.com/JaidedAI/EasyOCR) → Terminal: install with `pip install "neocr[easyocr]"`, key: `e`
 - [RapidOCR](https://github.com/RapidAI/RapidOCR) → Terminal: install with `pip install "neocr[rapidocr]"`, key: `r`
@@ -101,6 +120,16 @@ Then launch neocr with: `PYNPUT_BACKEND_KEYBOARD=uinput neocr -r screencapture` 
 - Google Vision - You need a service account .json file named google_vision.json in `user directory/.config/` → Terminal: install with `pip install "neocr[gvision]"`, key: `g`
 - Azure Document Intelligence - You need to specify an api key and an endpoint in the config file → Terminal: install with `pip install "neocr[azure]"`, key: `v`
 - OCRSpace - You need to specify an api key in the config file. → Terminal key: `o`
+
+## Adding new engines
+
+Engines are plain Python modules dropped into `neocr/engines/detectors/`, `neocr/engines/recognizers/` or `neocr/engines/unified/`; they are discovered automatically by duck-typing (no registration lists, no forced inheritance):
+
+- a **detector** implements `detect_bboxes(image) -> OcrDetectionResult`, and can optionally expose `detect_masks()`, `detect_classes()` or `detect_confidence()`;
+- a **recognizer** implements `recognize_texts(image, crops, detections) -> OcrTextResult`;
+- a **unified** engine implements `read_full_image(image) -> OcrResult`.
+
+Return as much rich metadata as your model produces (bounding boxes, polygons, segmentation masks, class labels, confidences, line grouping, reading order) — the optional `BaseDetector`/`BaseRecognizer`/`BaseUnifiedEngine` blueprints in `neocr/pipeline/base.py` document every metadata field. Declare `ModelSpec`s to get automatic HuggingFace/direct-URL downloads with variant and size selection for free (see `neocr/engines/models.py`).
 
 ## Links
 

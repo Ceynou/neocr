@@ -5,7 +5,7 @@ import sys
 import time
 import importlib.resources
 
-from .ocr import *
+from .engines.registry import AVAILABLE_DETECTORS, AVAILABLE_RECOGNIZERS, AVAILABLE_UNIFIED
 from .config import Config
 
 if sys.platform == 'win32':
@@ -256,9 +256,11 @@ class ConfigGUI:
                 ('verbosity', 'int', 'Terminal/log window verbosity level:\n-2: show everything\n-1: only timestamps\n0: only errors\nGreater than 0: maximum amount of characters'),
             ],
             'Engines': [
-                ('engines', 'multicheckbox', 'List of enabled OCR engines'),
-                ('engine', 'dropdown', 'Primary OCR engine'),
-                ('engine_secondary', 'dropdown', 'Optional secondary OCR engine for screen capture'),
+                ('engines', 'multicheckbox', 'List of enabled OCR engine configurations (unified engines, or detector+recognizer pairs like "ctd+manga_ocr")'),
+                ('engine', 'dropdown', 'Primary OCR engine (unified engines, or a pair selected via detector+recognizer below takes precedence when set)'),
+                ('detector', 'dropdown', 'Text detector for the two-step pipeline (leave empty when using a unified engine)'),
+                ('recognizer', 'dropdown', 'Text recognizer for the two-step pipeline (leave empty when using a unified engine)'),
+                ('engine_secondary', 'dropdown', 'Optional secondary local engine configuration for two-pass screen capture'),
             ],
             'Screen capture': [
                 ('screen_capture_area', 'special_screen_capture_area', 'Area to capture'),
@@ -309,8 +311,14 @@ class ConfigGUI:
                 ('api_key', 'str', 'Azure API key', 'api_key_here'),
                 ('endpoint', 'str', 'Azure endpoint', 'https://YOURPROJECT.cognitiveservices.azure.com/'),
             ],
-            'mangaocr': [
-                ('pretrained_model_name_or_path', 'str', 'Model name or path', 'kha-white/manga-ocr-base'),
+            'manga_ocr': [
+                ('repo_id', 'str', 'HuggingFace repository or model path', 'kha-white/manga-ocr-base'),
+                ('force_cpu', 'bool', 'Force CPU usage', False),
+            ],
+            'hayai': [
+                ('repo_id', 'str', 'HuggingFace repository', 'JustANormalTinkerer/hayai-ocr-v2'),
+                ('max_num_patches', 'int', 'Max vision patches (256 standard, 384/512 dense text)', 256),
+                ('num_beams', 'int', 'Beam search width', 4),
                 ('force_cpu', 'bool', 'Force CPU usage', False),
             ],
             'easyocr': [
@@ -327,28 +335,72 @@ class ConfigGUI:
             'avision': [
                 ('fast_mode', 'bool', 'Use fast mode', False),
                 ('language_correction', 'bool', 'Enable language correction', True),
-            ]
+            ],
+            'ctd': [
+                ('force_cpu', 'bool', 'Force CPU usage', False),
+                ('chunking', 'bool', 'Split long lines into chunks (mokuro-style)', True),
+            ],
+            'meiki_detect': [
+                ('variant', 'dropdown', 'Model resolution variant', ['960x544', '320x192']),
+                ('det_threshold', 'float', 'Detection confidence threshold', 0.5),
+            ],
+            'meiki_rec': [
+                ('rec_threshold', 'float', 'Recognition confidence threshold', 0.1),
+                ('punct_conf_factor', 'float', 'Punctuation confidence factor', 0.2),
+            ],
+            'ndl_deim': [
+                ('det_conf_threshold', 'float', 'Detection confidence threshold', 0.25),
+            ],
+            'ndl_parseq': [
+                ('cascade', 'bool', 'Use the 30/50/100 model cascade (faster)', True),
+            ],
+            'animetext': [
+                ('size', 'dropdown', 'Model size', ['yolo12n', 'yolo12s', 'yolo12m', 'yolo12l', 'yolo12x']),
+                ('variant', 'dropdown', 'Model format', ['pt', 'onnx']),
+            ],
+            'lordtrilink': [
+                ('variant', 'dropdown', 'Model format', ['pt', 'onnx-fp32', 'onnx-fp16', 'tflite-fp32', 'tflite-int8']),
+            ],
+            'yomitoku_dbnet': [
+                ('box_thresh', 'float', 'Box threshold', 0.5),
+            ],
+            'yomitoku_parseq': [
+                ('variant', 'dropdown', 'Model variant', ['base', 'small']),
+            ],
         }
 
     def _get_engine_info(self):
         self.all_engines = []
+        self.detector_engines = []
+        self.recognizer_engines = []
         self.secondary_engines = []
-        self.engine_name_to_class = {}
-        self.engine_class_to_display = {}
+        self.display_to_internal = {}
+        self.unified_internal_to_display = {}
+        self.detector_internal_to_display = {}
+        self.recognizer_internal_to_display = {}
         self.config_entry_to_engines = {}
-        for _, engine_class in inspect.getmembers(sys.modules[__name__], self._is_engine_class):
-            self._process_engine_class(engine_class)
+        for engine_class in sorted(AVAILABLE_UNIFIED.values(), key=lambda c: c.readable_name):
+            self._process_engine_class(engine_class, 'unified')
+        for engine_class in sorted(AVAILABLE_DETECTORS.values(), key=lambda c: c.readable_name):
+            self._process_engine_class(engine_class, 'detector')
+        for engine_class in sorted(AVAILABLE_RECOGNIZERS.values(), key=lambda c: c.readable_name):
+            self._process_engine_class(engine_class, 'recognizer')
 
-    def _is_engine_class(self, obj):
-        return inspect.isclass(obj) and hasattr(obj, '__module__') and obj.__module__ and __package__ + '.ocr' in obj.__module__ and hasattr(obj, 'name')
-
-    def _process_engine_class(self, engine_class):
+    def _process_engine_class(self, engine_class, kind):
         internal_name = engine_class.name
         display_name = engine_class.readable_name
 
-        self.all_engines.append(display_name)
-        self.engine_name_to_class[display_name] = engine_class
-        self.engine_class_to_display[internal_name] = display_name
+        if kind == 'unified':
+            self.all_engines.append(display_name)
+            self.unified_internal_to_display[internal_name] = display_name
+        elif kind == 'detector':
+            self.detector_engines.append(display_name)
+            self.detector_internal_to_display[internal_name] = display_name
+        else:
+            self.recognizer_engines.append(display_name)
+            self.recognizer_internal_to_display[internal_name] = display_name
+
+        self.display_to_internal[display_name] = internal_name
 
         config_entry = engine_class.config_entry
 
@@ -357,7 +409,7 @@ class ConfigGUI:
                 self.config_entry_to_engines[config_entry] = []
             self.config_entry_to_engines[config_entry].append(display_name)
 
-        if engine_class.local and engine_class.coordinate_support:
+        if kind == 'unified' and engine_class.local and engine_class.threading_support and getattr(engine_class.capabilities, 'paragraphs', False):
             self.secondary_engines.append(display_name)
 
     def _create_widgets(self):
@@ -565,6 +617,10 @@ class ConfigGUI:
             dropdown_values = [''] + self.all_engines
         elif option == 'engine_secondary':
             dropdown_values = [''] + self.secondary_engines
+        elif option == 'detector':
+            dropdown_values = [''] + self.detector_engines
+        elif option == 'recognizer':
+            dropdown_values = [''] + self.recognizer_engines
 
         widget = ttk.Combobox(parent, textvariable=var, values=dropdown_values, state='readonly')
         widget.pack(side=tk.LEFT, fill=tk.X)
@@ -670,6 +726,8 @@ class ConfigGUI:
 
         container_row = 0
         for config_entry, engine_names in self.config_entry_to_engines.items():
+            if not self.engine_config_options.get(config_entry):
+                continue
             self._create_engine_config_frame(config_entry, engine_names, container_row)
             container_row += 1
 
@@ -727,6 +785,16 @@ class ConfigGUI:
             var = tk.StringVar()
             widget = ttk.Spinbox(parent, textvariable=var, from_=0, to=10000)
             var.set(str(default_value))
+            widget.pack(side=tk.LEFT)
+        elif widget_type == 'float':
+            var = tk.StringVar()
+            widget = ttk.Spinbox(parent, textvariable=var, from_=0.0, to=1.0, increment=0.05, format='%.2f')
+            var.set(str(default_value))
+            widget.pack(side=tk.LEFT)
+        elif widget_type == 'dropdown':
+            var = tk.StringVar()
+            widget = ttk.Combobox(parent, textvariable=var, values=default_value, state='readonly')
+            var.set(default_value[0] if default_value else '')
             widget.pack(side=tk.LEFT)
         else:
             var = tk.StringVar()
@@ -971,10 +1039,13 @@ class ConfigGUI:
             self._set_multicheckbox_value(widget_info, value)
         elif option in ['engine', 'engine_secondary']:
             var = widget_info['var']
-            if value in self.engine_class_to_display:
-                var.set(self.engine_class_to_display[value])
-            else:
-                var.set(value)
+            var.set(self.unified_internal_to_display.get(value, value))
+        elif option == 'detector':
+            var = widget_info['var']
+            var.set(self.detector_internal_to_display.get(value, value))
+        elif option == 'recognizer':
+            var = widget_info['var']
+            var.set(self.recognizer_internal_to_display.get(value, value))
         else:
             var = widget_info['var']
             var.set(value)
@@ -1022,7 +1093,7 @@ class ConfigGUI:
         enabled_display_names = []
 
         for internal_name in enabled_engines:
-            display_name = self.engine_class_to_display.get(internal_name, internal_name)
+            display_name = self.unified_internal_to_display.get(internal_name, internal_name)
             enabled_display_names.append(display_name)
 
         for engine, engine_var in var.items():
@@ -1056,7 +1127,7 @@ class ConfigGUI:
             return str(widget_info['var'].get())
         elif widget_info['type'] == 'multicheckbox':
             return self._get_multicheckbox_value(widget_info)
-        elif option in ['engine', 'engine_secondary']:
+        elif option in ['engine', 'engine_secondary', 'detector', 'recognizer']:
             return self._get_engine_dropdown_value(widget_info)
         else:
             return self._get_string_value(widget_info, option)
@@ -1097,8 +1168,7 @@ class ConfigGUI:
         selected_internal_names = []
 
         for display_name in selected_display_names:
-            engine_class = self.engine_name_to_class.get(display_name)
-            selected_internal_names.append(engine_class.name)
+            selected_internal_names.append(self.display_to_internal.get(display_name, display_name))
 
         return ','.join(selected_internal_names)
 
@@ -1106,8 +1176,7 @@ class ConfigGUI:
         display_name = widget_info['var'].get()
         if not display_name:
             return ''
-        engine_class = self.engine_name_to_class.get(display_name)
-        return engine_class.name
+        return self.display_to_internal.get(display_name, display_name)
 
     def _get_string_value(self, widget_info, option):
         value = widget_info['var'].get()
@@ -1164,6 +1233,8 @@ class ConfigGUI:
         for config_entry, config_data in self.engine_config_widgets.items():
             for option_name, option_type, help_text, default_value in self.engine_config_options[config_entry]:
                 if option_name in config_data['widgets']:
+                    if option_type == 'dropdown' and isinstance(default_value, (list, tuple)) and default_value:
+                        default_value = default_value[0]
                     self._set_engine_config_value(config_entry, option_name, str(default_value))
 
     def reset_to_defaults(self):

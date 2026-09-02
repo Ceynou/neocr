@@ -1,0 +1,240 @@
+"""
+Benchmark OCR pipeline configurations against ground truth annotations.
+
+Ground truth format (mokuro JSON): one .json per image with `blocks`,
+each block holding `lines` (text) and `lines_coords` (quads, pixel coords,
+ordered clockwise starting top-left).
+
+Usage:
+    python -m neocr.benchmark --detector ctd --recognizer manga_ocr [paths...]
+    python -m neocr.benchmark --engine ndlocrlite [paths...]
+
+Defaults to the test_ocr directory shipped next to the repository root.
+Scoring: per-image line-level character error rate (CER, after light
+normalization) via greedy matching of predicted to ground truth lines, and
+box IoU for matched lines. This is informative, not a gate: any pipeline
+that produces output passes.
+"""
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+from typing import List, Optional
+
+from loguru import logger
+
+from .config import config
+from .pipeline.pipeline import build_pipeline
+from .pipeline.data_types import OcrResult
+
+
+def normalize_text(text: str) -> str:
+    import re
+    text = text.replace('…', '...')
+    text = re.sub('[・.]{2,}', lambda x: (x.end() - x.start()) * '.', text)
+    try:
+        import jaconv
+        text = jaconv.h2z(text, ascii=True, digit=True)
+    except ImportError:
+        pass
+    text = re.sub(r'\s+', '', text)
+    return text
+
+
+def levenshtein(a: str, b: str) -> int:
+    if len(a) < len(b):
+        a, b = b, a
+    previous = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        current = [i]
+        for j, cb in enumerate(b, 1):
+            current.append(min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + (ca != cb)))
+        previous = current
+    return previous[-1]
+
+
+def flatten_result(result: OcrResult):
+    """[(normalized_text, raw_text, bounding_box)] for every line."""
+    lines = []
+    if result.whole_image_texts:
+        for text in result.whole_image_texts:
+            if text.strip():
+                lines.append((normalize_text(text), text, None))
+        return lines
+    for p in result.paragraphs:
+        for l in p.lines:
+            text = l.text or ''.join(w.text for w in l.words)
+            if text.strip():
+                lines.append((normalize_text(text), text, l.bounding_box))
+    return lines
+
+
+def load_ground_truth(path: Path):
+    data = json.loads(path.read_text(encoding='utf-8'))
+    gt_lines = []
+    for block in data.get('blocks', []):
+        for text, quad in zip(block.get('lines', []), block.get('lines_coords', [])):
+            gt_lines.append({
+                'text': normalize_text(text),
+                'raw': text,
+                'quad': quad,
+                'vertical': block.get('vertical', False),
+            })
+    return data.get('img_width'), data.get('img_height'), gt_lines
+
+
+def quad_iou(quad, box, img_width, img_height) -> Optional[float]:
+    if box is None or quad is None:
+        return None
+    xs = [p[0] for p in quad]
+    ys = [p[1] for p in quad]
+    gx1, gy1, gx2, gy2 = min(xs), min(ys), max(xs), max(ys)
+    px1, px2 = box.left * img_width, box.right * img_width
+    py1, py2 = box.top * img_height, box.bottom * img_height
+    ix1, iy1 = max(gx1, px1), max(gy1, py1)
+    ix2, iy2 = min(gx2, px2), min(gy2, py2)
+    if ix2 <= ix1 or iy2 <= iy1:
+        return 0.0
+    inter = (ix2 - ix1) * (iy2 - iy1)
+    union = (gx2 - gx1) * (gy2 - gy1) + (px2 - px1) * (py2 - py1) - inter
+    return inter / union if union > 0 else 0.0
+
+
+def match_lines(pred_lines, gt_lines):
+    """Greedy 1:1 matching by text similarity then distance."""
+    candidates = []
+    for pi, (ptext, praw, box) in enumerate(pred_lines):
+        for gi, gt in enumerate(gt_lines):
+            if not ptext and not gt['text']:
+                continue
+            distance = levenshtein(ptext, gt['text'])
+            max_len = max(len(ptext), len(gt['text']), 1)
+            similarity = 1.0 - distance / max_len
+            if similarity > 0.3:
+                candidates.append((similarity, pi, gi))
+    candidates.sort(reverse=True)
+    used_p, used_g = set(), set()
+    matches = []
+    for similarity, pi, gi in candidates:
+        if pi in used_p or gi in used_g:
+            continue
+        used_p.add(pi)
+        used_g.add(gi)
+        matches.append((pi, gi, similarity))
+    return matches, used_p, used_g
+
+
+def evaluate_image(pipeline, image_path: Path, gt_path: Path):
+    import pillow_jxl  # noqa: F401
+    from PIL import Image
+    try:
+        import pillow_avif  # noqa: F401
+    except ImportError:
+        pass
+
+    img_width, img_height, gt_lines = load_ground_truth(gt_path)
+    img = Image.open(image_path).convert('RGB')
+
+    start = time.monotonic()
+    ok, result = pipeline(img)
+    elapsed = time.monotonic() - start
+    if not ok:
+        return {'error': result, 'elapsed': elapsed}
+
+    pred_lines = flatten_result(result)
+    matches, used_p, used_g = match_lines(pred_lines, gt_lines)
+
+    total_chars = sum(len(gt['text']) for gt in gt_lines) or 1
+    total_distance = 0
+    ious = []
+    for pi, gi, _similarity in matches:
+        ptext, _praw, box = pred_lines[pi]
+        gt = gt_lines[gi]
+        total_distance += levenshtein(ptext, gt['text'])
+        iou = quad_iou(gt['quad'], box, img_width, img_height)
+        if iou is not None:
+            ious.append(iou)
+    # unmatched ground truth lines count as full errors
+    for gi in range(len(gt_lines)):
+        if gi not in used_g:
+            total_distance += len(gt_lines[gi]['text'])
+
+    return {
+        'elapsed': elapsed,
+        'gt_lines': len(gt_lines),
+        'pred_lines': len(pred_lines),
+        'matched': len(matches),
+        'cer': total_distance / total_chars,
+        'line_recall': len(matches) / len(gt_lines) if gt_lines else 0.0,
+        'precision': len(matches) / len(pred_lines) if pred_lines else 0.0,
+        'mean_iou': sum(ious) / len(ious) if ious else None,
+    }
+
+
+def find_test_data(paths: List[str]):
+    if paths:
+        candidates = [Path(p) for p in paths]
+    else:
+        candidates = [Path.cwd() / 'test_ocr']
+    images = []
+    for candidate in candidates:
+        if candidate.is_dir():
+            images.extend(sorted(
+                p for p in candidate.iterdir()
+                if p.suffix.lower() in ('.png', '.jpg', '.jpeg', '.webp', '.bmp', '.jxl', '.avif')
+            ))
+        elif candidate.is_file():
+            images.append(candidate)
+    return [img for img in images if img.with_suffix('.json').exists()]
+
+
+def main():
+    argparser = argparse.ArgumentParser(prog='neocr-benchmark', description=__doc__)
+    argparser.add_argument('--detector', type=str, help='Detector engine name')
+    argparser.add_argument('--recognizer', type=str, help='Recognizer engine name')
+    argparser.add_argument('--engine', type=str, help='Unified engine name (overrides detector/recognizer)')
+    argparser.add_argument('paths', nargs='*', help='Image files or a directory (default: ./test_ocr)')
+    args = argparser.parse_args()
+
+    images = find_test_data(args.paths)
+    if not images:
+        logger.error('No test images with matching .json ground truth found')
+        sys.exit(1)
+
+    pipeline = build_pipeline(args.detector, args.recognizer, args.engine, config.get_engine,
+                              language=config.get_general('language'))
+    if pipeline is None or not pipeline.available:
+        logger.error('Requested pipeline is not available')
+        sys.exit(1)
+
+    logger.info(f'Benchmarking {pipeline.readable_name} on {len(images)} image(s)')
+    results = []
+    for image_path in images:
+        gt_path = image_path.with_suffix('.json')
+        result = evaluate_image(pipeline, image_path, gt_path)
+        if 'error' in result:
+            logger.warning(f'{image_path.name}: pipeline error: {result["error"]}')
+            continue
+        results.append(result)
+        logger.info(
+            f'{image_path.name}: CER {result["cer"]:.3f} | line recall {result["line_recall"]:.2f} '
+            f'({result["matched"]}/{result["gt_lines"]}) | precision {result["precision"]:.2f} '
+            f'| IoU {result["mean_iou"]:.2f}' if result['mean_iou'] is not None else
+            f'{image_path.name}: CER {result["cer"]:.3f} | line recall {result["line_recall"]:.2f} '
+            f'({result["matched"]}/{result["gt_lines"]}) | precision {result["precision"]:.2f}'
+        )
+
+    if results:
+        n = len(results)
+        cer = sum(r['cer'] for r in results) / n
+        recall = sum(r['line_recall'] for r in results) / n
+        precision = sum(r['precision'] for r in results) / n
+        elapsed = sum(r['elapsed'] for r in results) / n
+        ious = [r['mean_iou'] for r in results if r['mean_iou'] is not None]
+        logger.info(f'== {pipeline.readable_name}: mean CER {cer:.3f} | line recall {recall:.2f} | precision {precision:.2f} | IoU {sum(ious)/len(ious) if ious else float("nan"):.2f} | {elapsed:.2f}s/image')
+
+
+if __name__ == '__main__':
+    main()

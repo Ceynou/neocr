@@ -1,3096 +1,321 @@
-import sys
-import time
-import threading
-import multiprocessing
-import queue
-import io
-import re
-import inspect
-import os
-import json
+"""
+neocr orchestrator: wires input sources, pipelines and outputs together.
+
+The heavy lifting lives in dedicated packages:
+  neocr.inputs      image sources (clipboard, directory, websocket, ...)
+  neocr.processing  text filtering, output handling, state transitions
+  neocr.engines     the OCR engine registry (detectors/recognizers/unified)
+  neocr.pipeline    result types and the detector+recognizer assembly
+"""
+
+import atexit
 import collections
-import socketserver
-import logging
-import base64
+import ctypes
+import errno
+import fcntl
+import json
+import multiprocessing
+import os
+import queue
+import signal
+import sys
+import threading
+import time
 import urllib.request
 from pathlib import Path
 
-from PIL import Image
 from loguru import logger
 
-from .ocr import *
+from . import __version_string__
 from .config import config
-from .screen_coordinate_picker import get_screen_selection, terminate_selector_if_running
-from .config_editor import main as config_editor_main
-from .log_viewer import main as log_viewer_main
-from .tray_icon import start_minimal_tray, start_full_tray, terminate_tray_process_if_running, wait_for_tray_process
-
-is_wayland = sys.platform == 'linux' and os.environ.get('XDG_SESSION_TYPE', '').lower() == 'wayland'
-
-def load_not_essential_libraries():
-    class GlobalImport:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            caller_frame = inspect.getouterframes(inspect.currentframe())[1].frame
-            collector = inspect.getargvalues(caller_frame).locals
-            caller_frame.f_globals.update(collector)
-
-    with GlobalImport():
-        import signal
-        import atexit
-        import asyncio
-        import socket
-        from datetime import datetime
-        from dataclasses import asdict
-
-        from PIL import ImageDraw, ImageFile
-        import jaconv
-        import psutil
-        import websockets
-        from pynputfix import keyboard
-        from desktop_notifier import DesktopNotifierSync, Urgency
-        import obsws_python as obs
-
-        if sys.platform == 'darwin':
-            import select
-            import termios
-            import fcntl
-            import errno
-            import platform
-            import objc
-            from AppKit import NSData, NSImage, NSBitmapImageRep, NSDeviceRGBColorSpace, NSGraphicsContext, NSZeroPoint, NSZeroRect, NSCompositingOperationCopy, NSPasteboard, \
-                               NSPasteboardTypeTIFF
-            from Quartz import CGWindowListCreateImageFromArray, kCGWindowImageBoundsIgnoreFraming, CGRectMake, CGRectNull, CGMainDisplayID, CGWindowListCopyWindowInfo, \
-                               CGWindowListCreateDescriptionFromArray, kCGWindowListOptionOnScreenOnly, kCGWindowListExcludeDesktopElements, kCGWindowListOptionIncludingWindow, \
-                               kCGWindowName, kCGNullWindowID, CGImageGetWidth, CGImageGetHeight, CGDataProviderCopyData, CGImageGetDataProvider, CGImageGetBytesPerRow, \
-                               kCGWindowImageNominalResolution, CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess
-            from HIServices import AXIsProcessTrustedWithOptions
-            from ApplicationServices import kAXTrustedCheckOptionPrompt
-            from Foundation import NSString
-            from ScreenCaptureKit import SCContentFilter, SCScreenshotManager, SCShareableContent, SCStreamConfiguration, SCCaptureResolutionNominal
-        elif sys.platform == 'win32':
-            import ctypes
-            import msvcrt
-            import win32gui
-            import win32ui
-            import win32api
-            import win32con
-            import win32process
-            import win32clipboard
-            import pywintypes
-        elif sys.platform == 'linux':
-            import select
-            import termios
-            import fcntl
-            import errno
-            from PIL import ImageGrab
-            import pyperclip
-
-        ImageFile.LOAD_TRUNCATED_IMAGES = True
-        logging.getLogger('obsws_python').setLevel(logging.CRITICAL)
-
-        if is_wayland:
-            from . import wayland_mss_shim
-            mss = wayland_mss_shim.MSSModuleShim()
-            from pywayland.client import Display
-            from pywayland.protocol.wayland import WlSeat
-            from .pywayland_ext_data_control_v1 import ExtDataControlManagerV1
-        else:
-            import mss
-
-
-class ClipboardThread(threading.Thread):
-    def __init__(self):
-        super().__init__(daemon=True)
-        self.delay_seconds = config.get_general('delay_seconds')
-        self.last_update = time.monotonic()
-
-    def normalize_macos_clipboard(self, img):
-        ns_data = NSData.dataWithBytes_length_(img, len(img))
-        ns_image = NSImage.alloc().initWithData_(ns_data)
-
-        new_image = NSBitmapImageRep.alloc().initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel_(
-            None,  # Set to None to create a new bitmap
-            int(ns_image.size().width),
-            int(ns_image.size().height),
-            8,  # Bits per sample
-            4,  # Samples per pixel (R, G, B, A)
-            True,  # Has alpha
-            False,  # Is not planar
-            NSDeviceRGBColorSpace,
-            0,  # Automatically compute bytes per row
-            32  # Bits per pixel (8 bits per sample * 4 samples per pixel)
-        )
-
-        context = NSGraphicsContext.graphicsContextWithBitmapImageRep_(new_image)
-        NSGraphicsContext.setCurrentContext_(context)
-
-        ns_image.drawAtPoint_fromRect_operation_fraction_(
-            NSZeroPoint,
-            NSZeroRect,
-            NSCompositingOperationCopy,
-            1.0
-        )
-
-        return bytearray(new_image.TIFFRepresentation())
-
-    def process_message(self, hwnd: int, msg: int, wparam: int, lparam: int):
-        WM_CLIPBOARDUPDATE = 0x031D
-        timestamp = time.monotonic()
-        if msg == WM_CLIPBOARDUPDATE and timestamp - self.last_update > 1 and not paused.is_set():
-            self.last_update = timestamp
-            wait_counter = 0
-            while True:
-                try:
-                    win32clipboard.OpenClipboard()
-                    break
-                except pywintypes.error:
-                    pass
-                if wait_counter == 3:
-                    return 0
-                time.sleep(0.1)
-                wait_counter += 1
-            try:
-                if win32clipboard.IsClipboardFormatAvailable(win32con.CF_BITMAP) and win32clipboard.IsClipboardFormatAvailable(win32clipboard.CF_DIB):
-                    img = win32clipboard.GetClipboardData(win32clipboard.CF_DIB)
-                    image_queue.put((img, False, None))
-            except pywintypes.error:
-                pass
-            try:
-                win32clipboard.CloseClipboard()
-            except pywintypes.error:
-                pass
-        return 0
-
-    def create_window(self):
-        className = 'ClipboardHook'
-        wc = win32gui.WNDCLASS()
-        wc.lpfnWndProc = self.process_message
-        wc.lpszClassName = className
-        wc.hInstance = win32api.GetModuleHandle(None)
-        class_atom = win32gui.RegisterClass(wc)
-        return win32gui.CreateWindow(class_atom, className, 0, 0, 0, 0, 0, 0, 0, wc.hInstance, None)
-
-    def run(self):
-        if sys.platform == 'win32':
-            hwnd = self.create_window()
-            self.thread_id = win32api.GetCurrentThreadId()
-            ctypes.windll.user32.AddClipboardFormatListener(hwnd)
-            win32gui.PumpMessages()
-        else:
-            is_macos = sys.platform == 'darwin'
-            if is_macos:
-                pasteboard = NSPasteboard.generalPasteboard()
-                count = pasteboard.changeCount()
-
-            process_clipboard = False
-            img = None
-
-            while not terminated.is_set():
-                if paused.is_set():
-                    sleep_time = 0.5
-                    process_clipboard = False
-                else:
-                    sleep_time = self.delay_seconds
-                    if is_macos:
-                        with objc.autorelease_pool():
-                            old_count = count
-                            count = pasteboard.changeCount()
-                            if process_clipboard and count != old_count:
-                                wait_counter = 0
-                                while len(pasteboard.types()) == 0 and wait_counter < 3:
-                                    time.sleep(0.1)
-                                    wait_counter += 1
-                                if NSPasteboardTypeTIFF in pasteboard.types():
-                                    img = self.normalize_macos_clipboard(pasteboard.dataForType_(NSPasteboardTypeTIFF))
-                                    image_queue.put((img, False, None))
-                    else:
-                        old_img = img
-                        try:
-                            img = ImageGrab.grabclipboard()
-                        except:
-                            pass
-                        else:
-                            if (process_clipboard and isinstance(img, Image.Image) and \
-                                (not are_images_identical(img, old_img))):
-                                image_queue.put((img, False, None))
-
-                    process_clipboard = True
-
-                if not terminated.is_set():
-                    time.sleep(sleep_time)
-
-
-class WaylandClipboardThread(threading.Thread):
-    def __init__(self, read):
-        super().__init__(daemon=True)
-        self.read = read
-        self.display = None
-        self.registry = None
-        self.manager = None
-        self.seat = None
-        self.data_device = None
-        self.globals_dict = {}
-        self.copy_lock = threading.Lock()
-        self.copy_queue = queue.Queue(maxsize=1)
-        self.started = False
-
-    def setup(self):
-        try:
-            self.display = Display()
-            self.display.connect()
-
-            self.registry = self.display.get_registry()
-            self.registry.dispatcher['global'] = self.registry_handler
-            self.display.roundtrip()
-
-            if 'ext_data_control_manager_v1' not in self.globals_dict:
-                raise OSError('ext_data_control_manager_v1 is not available')
-
-            if 'wl_seat' not in self.globals_dict:
-                raise OSError('wl_seat is not available')
-
-            manager_id, manager_version = self.globals_dict['ext_data_control_manager_v1']
-            self.manager = self.registry.bind(manager_id, ExtDataControlManagerV1, min(manager_version, 1))
-            seat_id, seat_version = self.globals_dict['wl_seat']
-            self.seat = self.registry.bind(seat_id, WlSeat, min(seat_version, 7))
-
-            self.data_device = self.manager.get_data_device(self.seat)
-            if self.read:
-                self.data_device.dispatcher['data_offer'] = self.handle_data_offer
-                self.data_device.dispatcher['selection'] = self.handle_selection
-            self.display.roundtrip()
-            self.started = True
-        except Exception as e:
-            self.cleanup()
-            exit_with_error(f'Failed to setup Wayland clipboard: {e}')
-
-    def registry_handler(self, registry, id_num, interface, version):
-        self.globals_dict[interface] = (id_num, version)
-
-    def offer_handler(self, offer, mime_type):
-        if mime_type.startswith('image/'):
-            offer.mime_types.append(mime_type)
-
-    def handle_data_offer(self, data_device, offer):
-        offer.mime_types = []
-        offer.dispatcher['offer'] = self.offer_handler
-
-    def handle_selection(self, data_device, offer):
-        if offer is None or not self.started:
-            return
-        if not hasattr(offer, 'mime_types') or not offer.mime_types:
-            return
-
-        preferred_order = ['image/png', 'image/bmp', 'image/tiff', 'image/jpeg', 'image/jpg', 'image/webp', 'image/gif']
-
-        chosen_mime = None
-        for mime in preferred_order:
-            if mime in offer.mime_types:
-                chosen_mime = mime
-                break
-
-        if not chosen_mime:
-            return
-
-        read_fd = None
-        write_fd = None
-        try:
-            read_fd, write_fd = os.pipe()
-
-            # Set read end to non-blocking
-            flags = fcntl.fcntl(read_fd, fcntl.F_GETFL)
-            fcntl.fcntl(read_fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
-
-            # Request data transfer
-            offer.receive(chosen_mime, write_fd)
-            self.display.flush()
-
-            # Close write end in our process - Wayland compositor now owns it
-            os.close(write_fd)
-            write_fd = None
-
-            img_data = bytearray()
-            start_time = time.monotonic()
-
-            while time.monotonic() - start_time < 2:
-                rlist, _, _ = select.select([read_fd], [], [], 0.1)
-                if not rlist:
-                    continue
-
-                try:
-                    chunk = os.read(read_fd, 65536)
-                    if not chunk: # EOF
-                        break
-                    img_data.extend(chunk)
-                except BlockingIOError:
-                    continue
-                except (OSError, IOError) as e:
-                    if e.errno != errno.EAGAIN:
-                        break
-
-            if img_data and not paused.is_set():
-                image_queue.put((img_data, False, None))
-        finally:
-            for fd in (read_fd, write_fd):
-                if fd is not None:
-                    try:
-                        os.close(fd)
-                    except:
-                        pass
-
-    def data_source_send(self, data_source, mime_type, fd):
-        try:
-            os.write(fd, data_source.text)
-        except:
-            pass
-        os.close(fd)
-        data_source.text_sent.set()
-
-    def data_source_cancelled(self, data_source):
-        data_source.destroy()
-
-    def cleanup(self):
-        with self.copy_lock:
-            self.started = False
-            try:
-                data_source = self.copy_queue.get_nowait()
-                data_source.text_sent.set()
-            except queue.Empty:
-                pass
-            if self.data_device is not None:
-                try:
-                    self.data_device.destroy()
-                except:
-                    pass
-                self.data_device = None
-            if self.seat is not None:
-                try:
-                    self.seat.destroy()
-                except:
-                    pass
-                self.seat = None
-            if self.manager is not None:
-                try:
-                    self.manager.destroy()
-                except:
-                    pass
-                self.manager = None
-            if self.registry is not None:
-                try:
-                    self.registry.destroy()
-                except:
-                    pass
-                self.registry = None
-            if self.display is not None:
-                try:
-                    self.display.disconnect()
-                except:
-                    pass
-                self.display = None
-
-
-    def copy_text(self, text):
-        with self.copy_lock:
-            if not self.started:
-                return
-
-            text_sent = threading.Event()
-            data_source = self.manager.create_data_source()
-            data_source.text = text.encode()
-            data_source.text_sent = text_sent
-            data_source.offer('text/plain')
-            data_source.offer('text/plain;charset=utf-8')
-            data_source.offer('TEXT')
-            data_source.offer('STRING')
-            data_source.offer('UTF8_STRING')
-            data_source.dispatcher['send'] = self.data_source_send
-            data_source.dispatcher['cancelled'] = self.data_source_cancelled
-
-            try:
-                self.copy_queue.put_nowait(data_source)
-            except queue.Full:
-                try:
-                    self.copy_queue.get_nowait()
-                except queue.Empty:
-                    pass
-                self.copy_queue.put_nowait(data_source)
-
-        text_sent.wait(timeout=0.4)
-
-    def run(self):
-        self.setup()
-        display_fd = self.display.get_fd()
-        while not terminated.is_set():
-            rlist, _, _ = select.select([display_fd], [], [], 0.05)
-            if rlist:
-                self.display.dispatch(block=True)
-            try:
-                data_source = self.copy_queue.get_nowait()
-                self.data_device.set_selection(data_source)
-                self.display.dispatch(block=True)
-            except queue.Empty:
-                pass
-        self.cleanup()
-
-
-class DirectoryWatcher(threading.Thread):
-    def __init__(self, path):
-        super().__init__(daemon=True)
-        self.path = path
-        self.delay_seconds = config.get_general('delay_seconds')
-        self.skip_existing = config.get_general('skip_existing_images')
-        self.last_update = time.monotonic()
-        self.allowed_extensions = ('.png', '.jpg', '.jpeg', '.bmp', '.gif', '.webp')
-
-    def get_path_key(self, path):
-        return path, path.lstat().st_mtime
-
-    def run(self):
-        old_paths = set()
-        first_check = True
-        while not terminated.is_set():
-            if paused.is_set():
-                sleep_time = 0.5
-            else:
-                sleep_time = self.delay_seconds
-
-            if first_check or not paused.is_set():
-                for path in self.path.iterdir():
-                    if path.suffix.lower() in self.allowed_extensions:
-                        path_key = self.get_path_key(path)
-                        if path_key not in old_paths:
-                            old_paths.add(path_key)
-
-                            skip_add = paused.is_set() or (first_check and self.skip_existing)
-                            if not skip_add:
-                                image_queue.put((path, False, None))
-                first_check = False
-
-            if not terminated.is_set():
-                time.sleep(sleep_time)
-
-
-class WebsocketServerThread(threading.Thread):
-    def __init__(self, read):
-        super().__init__(daemon=True)
-        self._loop = None
-        self.read = read
-        self.clients = set()
-        self._event = threading.Event()
-
-    @property
-    def loop(self):
-        self._event.wait()
-        return self._loop
-
-    async def send_text_coroutine(self, text):
-        for client in self.clients:
-            await client.send(text)
-
-    async def server_handler(self, websocket):
-        self.clients.add(websocket)
-        try:
-            async for message in websocket:
-                if self.read and not paused.is_set():
-                    image_queue.put((message, False, None))
-                    try:
-                        await websocket.send('True')
-                    except websockets.exceptions.ConnectionClosedOK:
-                        pass
-                else:
-                    try:
-                        await websocket.send('False')
-                    except websockets.exceptions.ConnectionClosedOK:
-                        pass
-        except websockets.exceptions.ConnectionClosedError:
-            pass
-        finally:
-            self.clients.remove(websocket)
-
-    def send_text(self, text):
-        return asyncio.run_coroutine_threadsafe(self.send_text_coroutine(text), self.loop)
-
-    def stop_server(self):
-        try:
-            self.loop.call_soon_threadsafe(self._stop_event.set)
-        except RuntimeError:
-            pass
-
-    def run(self):
-        async def main():
-            self._loop = asyncio.get_running_loop()
-            self._stop_event = stop_event = asyncio.Event()
-            self._event.set()
-            websocket_port = config.get_general('websocket_port')
-            self.server = start_server = websockets.serve(self.server_handler, '0.0.0.0', websocket_port, max_size=1000000000)
-            try:
-                async with start_server:
-                    await stop_event.wait()
-            except OSError:
-                exit_with_error(f"Couldn't start websocket server. Make sure port {websocket_port} is not already in use")
-        asyncio.run(main())
-
-
-class UnixSocketRequestHandler(socketserver.BaseRequestHandler):
-    def handle(self):
-        conn = self.request
-        conn.settimeout(0.5)
-        img = bytearray()
-        magic = b'IMG_SIZE'
-        try:
-            img_size = sys.maxsize
-            header = conn.recv(len(magic))
-            if header == magic:
-                size_bytes = conn.recv(8)
-                if not size_bytes or len(size_bytes) < 8:
-                    raise ValueError
-                img_size = int.from_bytes(size_bytes)
-            else:
-                img.extend(header)
-            bytes_received = 0
-            while bytes_received < img_size:
-                remaining = img_size - bytes_received
-                chunk_size = min(4096, remaining)
-                data = conn.recv(chunk_size)
-                if not data:
-                    break
-                img.extend(data)
-                bytes_received += len(data)
-        except (TimeoutError, ValueError):
-            pass
-
-        try:
-            if not paused.is_set() and img:
-                image_queue.put((img, False, None))
-                conn.sendall(b'True')
-            else:
-                conn.sendall(b'False')
-        except:
-            pass
-
-
-class TextFiltering:
-    def __init__(self):
-        self.language = config.get_general('language')
-        self.json_output = config.get_general('output_format') == 'json'
-        self.frame_stabilization = 0 if config.get_general('screen_capture_delay_seconds') == -1 else config.get_general('screen_capture_frame_stabilization')
-        self.line_recovery = not self.json_output and config.get_general('screen_capture_line_recovery')
-        self.furigana_filter = config.get_general('furigana_filter')
-        self.merge_close_paragraphs = config.get_general('merge_close_paragraphs')
-        self.support_center_aligned_text = config.get_general('support_center_aligned_text')
-        self.debug_filtering = config.get_general('uwu')
-        self.last_frame_data = (None, None)
-        self.last_last_frame_data = (None, None)
-        self.stable_frame_data = None
-        self.last_frame_text = []
-        self.last_last_frame_text = []
-        self.stable_frame_text = []
-        self.processed_stable_frame = False
-        self.frame_stabilization_timestamp = 0
-        self.cj_regex = re.compile(r'[\u3041-\u3096\u30A1-\u30FA\u4E01-\u9FFF]')
-        self.kanji_regex = re.compile(r'[\u4E00-\u9FFF]')
-        self.regex = self._get_regex()
-        self.manual_regex_filter = self._get_manual_regex_filter()
-        self.kana_variants = {
-            'ぁ': ['ぁ', 'あ'], 'あ': ['ぁ', 'あ'],
-            'ぃ': ['ぃ', 'い'], 'い': ['ぃ', 'い'],
-            'ぅ': ['ぅ', 'う'], 'う': ['ぅ', 'う'],
-            'ぇ': ['ぇ', 'え'], 'え': ['ぇ', 'え'],
-            'ぉ': ['ぉ', 'お'], 'お': ['ぉ', 'お'],
-            'ァ': ['ァ', 'ア'], 'ア': ['ァ', 'ア'],
-            'ィ': ['ィ', 'イ'], 'イ': ['ィ', 'イ'],
-            'ゥ': ['ゥ', 'ウ'], 'ウ': ['ゥ', 'ウ'],
-            'ェ': ['ェ', 'エ'], 'エ': ['ェ', 'エ'],
-            'ォ': ['ォ', 'オ'], 'オ': ['ォ', 'オ'],
-            'ゃ': ['ゃ', 'や'], 'や': ['ゃ', 'や'],
-            'ゅ': ['ゅ', 'ゆ'], 'ゆ': ['ゅ', 'ゆ'],
-            'ょ': ['ょ', 'よ'], 'よ': ['ょ', 'よ'],
-            'ャ': ['ャ', 'ヤ'], 'ヤ': ['ャ', 'ヤ'],
-            'ュ': ['ュ', 'ユ'], 'ユ': ['ュ', 'ユ'],
-            'ョ': ['ョ', 'ヨ'], 'ヨ': ['ョ', 'ヨ'],
-            'っ': ['っ', 'つ'], 'つ': ['っ', 'つ'],
-            'ッ': ['ッ', 'ツ'], 'ツ': ['ッ', 'ツ'],
-            'ゎ': ['ゎ', 'わ'], 'わ': ['ゎ', 'わ'],
-            'ヮ': ['ヮ', 'ワ'], 'ワ': ['ヮ', 'ワ']
-        }
-
-    def _get_regex(self):
-        if self.language == 'ja':
-            return self.cj_regex
-        elif self.language == 'zh':
-            return self.kanji_regex
-        elif self.language == 'ko':
-            return re.compile(r'[\uAC00-\uD7AF]')
-        elif self.language == 'ar':
-            return re.compile(r'[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]')
-        elif self.language == 'ru':
-            return re.compile(r'[\u0400-\u04FF\u0500-\u052F\u2DE0-\u2DFF\uA640-\uA69F\u1C80-\u1C8F]')
-        elif self.language == 'el':
-            return re.compile(r'[\u0370-\u03FF\u1F00-\u1FFF]')
-        elif self.language == 'he':
-            return re.compile(r'[\u0590-\u05FF\uFB1D-\uFB4F]')
-        elif self.language == 'th':
-            return re.compile(r'[\u0E00-\u0E7F]')
-        else:
-            # Latin Extended regex for many European languages/English
-            return re.compile(
-            r'[a-zA-Z\u00C0-\u00FF\u0100-\u017F\u0180-\u024F\u0250-\u02AF\u1D00-\u1D7F\u1D80-\u1DBF\u1E00-\u1EFF\u2C60-\u2C7F\uA720-\uA7FF\uAB30-\uAB6F]')
-
-    def _get_manual_regex_filter(self):
-        manual_regex_filter = config.get_general('screen_capture_regex_filter')
-        if manual_regex_filter:
-            try:
-                return re.compile(manual_regex_filter)
-            except re.error as e:
-                logger.warning(f'Invalid screen capture regex filter: {e}')
-        return None
-
-    def _convert_small_kana_to_big(self, text):
-        converted_text = ''.join(self.kana_variants.get(char, [char])[-1] for char in text)
-        return converted_text
-
-    def get_line_text(self, line):
-        if line.text is not None:
-            return line.text
-        text_parts = []
-        for i, w in enumerate(line.words):
-            text_parts.append(w.text)
-            if i < len(line.words) - 1:
-                if w.separator is not None:
-                    text_parts.append(w.separator)
-                else:
-                    text_parts.append(' ')
-        return ''.join(text_parts)
-
-    def _normalize_line_for_comparison(self, line_text):
-        if not line_text.strip().replace('\n', ''):
-            return ''
-        filtered_text = ''.join(self.regex.findall(line_text))
-        if self.language == 'ja':
-            filtered_text = self._convert_small_kana_to_big(filtered_text)
-        return filtered_text
-
-    def find_changed_lines(self, pil_image, current_result):
-        if self.frame_stabilization == 0:
-            changed_lines = self._find_changed_lines_impl(current_result, self.last_frame_data[1])
-            if changed_lines is None:
-                return 0, 0, None
-            changed_lines_count = len(changed_lines)
-            self.last_frame_data = (pil_image, current_result)
-            if changed_lines_count and not self.json_output:
-                changed_regions_image = self._create_changed_regions_image(pil_image, changed_lines, None, None)
-                if not changed_regions_image:
-                    logger.warning('Error occurred while creating the differential image')
-                    return 0, 0, None
-                return changed_lines_count, 0, changed_regions_image
-            else:
-                return changed_lines_count, 0, None
-
-        changed_lines_stabilization = self._find_changed_lines_impl(current_result, self.last_frame_data[1])
-        if changed_lines_stabilization is None:
-            return 0, 0, None
-
-        frames_match = len(changed_lines_stabilization) == 0
-
-        logger.debug(f"Frames match: '{frames_match}'")
-
-        if frames_match:
-            if self.processed_stable_frame:
-                return 0, 0, None
-            if time.monotonic() - self.frame_stabilization_timestamp < self.frame_stabilization:
-                return 0, 0, None
-            changed_lines = self._find_changed_lines_impl(current_result, self.stable_frame_data)
-            if self.line_recovery and self.last_last_frame_data:
-                logger.debug('Checking for missed lines')
-                recovered_lines = self._find_changed_lines_impl(self.last_last_frame_data[1], self.stable_frame_data, current_result)
-                recovered_lines_count = len(recovered_lines) if recovered_lines else 0
-            else:
-                recovered_lines_count = 0
-                recovered_lines = []
-            self.processed_stable_frame = True
-            self.stable_frame_data = current_result
-            changed_lines_count = len(changed_lines)
-            if (changed_lines_count or recovered_lines_count) and not self.json_output:
-                if recovered_lines:
-                    changed_regions_image = self._create_changed_regions_image(pil_image, changed_lines, self.last_last_frame_data[0], recovered_lines)
-                else:
-                    changed_regions_image = self._create_changed_regions_image(pil_image, changed_lines, None, None)
-
-                if not changed_regions_image:
-                    logger.warning('Error occurred while creating the differential image')
-                    return 0, 0, None
-                return changed_lines_count, recovered_lines_count, changed_regions_image
-            else:
-                return changed_lines_count, recovered_lines_count, None
-        else:
-            self.last_last_frame_data = self.last_frame_data
-            self.last_frame_data = (pil_image, current_result)
-            self.processed_stable_frame = False
-            self.frame_stabilization_timestamp = time.monotonic()
-            return 0, 0, None
-
-    def _find_changed_lines_impl(self, current_result, previous_result, next_result=None):
-        if not current_result:
-            return None
-
-        changed_lines = []
-        current_lines = []
-        previous_lines = []
-        current_text = []
-        previous_text = []
-
-        for p in current_result.paragraphs:
-            current_lines.extend(p.lines)
-        if len(current_lines) == 0:
-            return None
-
-        for current_line in current_lines:
-            current_text_line = self.get_line_text(current_line)
-            current_text_line = self._normalize_line_for_comparison(current_text_line)
-            current_text.append(current_text_line)
-        if all(not current_text_line for current_text_line in current_lines):
-            return None
-
-        if previous_result:
-            for p in previous_result.paragraphs:
-                previous_lines.extend(p.lines)
-            if next_result:
-                for p in next_result.paragraphs:
-                    previous_lines.extend(p.lines)
-
-            for previous_line in previous_lines:
-                previous_text_line = self.get_line_text(previous_line)
-                previous_text_line = self._normalize_line_for_comparison(previous_text_line)
-                previous_text.append(previous_text_line)
-
-        all_previous_text = ''.join(previous_text)
-
-        logger.debug("Previous text: '{}'", previous_text)
-
-        for i, current_text_line in enumerate(current_text):
-            if not current_text_line:
-                continue
-
-            if not next_result and len(current_text_line) < 3:
-                text_similar = current_text_line in previous_text
-            else:
-                text_similar = current_text_line in all_previous_text
-
-            logger.debug("Current line: '{}' Similar: '{}'", current_text_line, text_similar)
-
-            if not text_similar:
-                if next_result:
-                    logger.opt(colors=True).debug("<red>Recovered line: '{}'</>", current_text_line)
-                changed_lines.append(current_lines[i])
-
-        return changed_lines
-
-    def find_changed_lines_text(self, current_result, two_pass_processing_active, recovered_lines_count):
-        frame_stabilization_active = self.frame_stabilization != 0
-
-        if (not frame_stabilization_active) or two_pass_processing_active:
-            changed_lines, changed_lines_count = self._find_changed_lines_text_impl(current_result, self.last_frame_text, None, None, recovered_lines_count, True)
-            if changed_lines is None:
-                return [], 0
-            self.last_frame_text = current_result
-            return changed_lines, changed_lines_count
-
-        changed_lines_stabilization, changed_lines_stabilization_count = self._find_changed_lines_text_impl(current_result, self.last_frame_text, None, None, 0, False)
-        if changed_lines_stabilization is None:
-            return [], 0
-
-        frames_match = changed_lines_stabilization_count == 0
-
-        logger.debug(f"Frames match: '{frames_match}'")
-
-        if frames_match:
-            if self.processed_stable_frame:
-                return [], 0
-            if time.monotonic() - self.frame_stabilization_timestamp < self.frame_stabilization:
-                return [], 0
-            if self.line_recovery and self.last_last_frame_text:
-                logger.debug('Checking for missed lines')
-                recovered_lines, recovered_lines_count = self._find_changed_lines_text_impl(self.last_last_frame_text, self.stable_frame_text, current_result, None, 0, False)
-            else:
-                recovered_lines_count = 0
-                recovered_lines = []
-            changed_lines, changed_lines_count = self._find_changed_lines_text_impl(current_result, self.stable_frame_text, None, recovered_lines, recovered_lines_count, True)
-            self.processed_stable_frame = True
-            self.stable_frame_text = current_result
-            return changed_lines, changed_lines_count
-        else:
-            self.last_last_frame_text = self.last_frame_text
-            self.last_frame_text = current_result
-            self.processed_stable_frame = False
-            self.frame_stabilization_timestamp = time.monotonic()
-            return [], 0
-
-    def _find_changed_lines_text_impl(self, current_result, previous_result, next_result, recovered_lines, recovered_lines_count, regex_filter):
-        if recovered_lines:
-            current_result = recovered_lines + current_result
-
-        if len(current_result) == 0:
-            return None, 0
-
-        changed_lines = []
-        current_lines = []
-        previous_text = []
-
-        for current_line in current_result:
-            current_text_line = self._normalize_line_for_comparison(current_line)
-            current_lines.append(current_text_line)
-        if all(not current_text_line for current_text_line in current_lines):
-            return None, 0
-
-        for prev_line in previous_result:
-            prev_text = self._normalize_line_for_comparison(prev_line)
-            previous_text.append(prev_text)
-        if next_result is not None:
-            for next_text in next_result:
-                previous_text.extend(next_text)
-
-        all_previous_text = ''.join(previous_text)
-
-        logger.opt(colors=True).debug("<magenta>Previous text: '{}'</>", previous_text)
-
-        first = True
-        changed_lines_count = 0
-        len_recovered_lines = 0 if not recovered_lines else len(recovered_lines)
-        for i, current_text in enumerate(current_lines):
-            changed_line = current_result[i]
-
-            if changed_line == '\n':
-                changed_lines.append(changed_line)
-                continue
-            if not current_text:
-                continue
-
-            if next_result is not None and len(current_text) < 3:
-                text_similar = current_text in previous_text
-            else:
-                text_similar = current_text in all_previous_text
-
-            logger.opt(colors=True).debug("<magenta>Current line: '{}' Similar: '{}'</>", changed_line, text_similar)
-
-            if text_similar:
-                continue
-
-            if (recovered_lines is None or i - len_recovered_lines < 0) and recovered_lines_count > 0:
-                if any(line.startswith(current_text) for j, line in enumerate(current_lines) if i != j):
-                    logger.opt(colors=True).debug("<magenta>Skipping recovered line: '{}'</>", changed_line)
-                    recovered_lines_count -= 1
-                    continue
-
-            if next_result is not None:
-                logger.opt(colors=True).debug("<red>Recovered line: '{}'</>", changed_line)
-
-            if first and len(current_text) > 3:
-                first = False
-                # For the first line, check if it contains the end of previous text
-                if regex_filter and all_previous_text:
-                    overlap = self._find_overlap(all_previous_text, current_text)
-                    if overlap and len(current_text) > len(overlap):
-                        logger.opt(colors=True).debug("<magenta>Found overlap: '{}'</>", overlap)
-                        changed_line = self._cut_at_overlap(changed_line, overlap)
-                        logger.opt(colors=True).debug("<magenta>After cutting: '{}'</>", changed_line)
-
-            if regex_filter and self.manual_regex_filter:
-                changed_line = self.manual_regex_filter.sub('', changed_line)
-            changed_lines.append(changed_line)
-            changed_lines_count += 1
-
-        return changed_lines, changed_lines_count
-
-    def _find_overlap(self, previous_text, current_text):
-        min_overlap_length = 3
-        max_overlap_length = min(len(previous_text), len(current_text))
-
-        for overlap_length in range(max_overlap_length, min_overlap_length - 1, -1):
-            previous_end = previous_text[-overlap_length:]
-            current_start = current_text[:overlap_length]
-
-            if previous_end == current_start:
-                return previous_end
-
-        return None
-
-    def _cut_at_overlap(self, current_line, overlap):
-        pattern_parts = []
-        for char in overlap:
-            if char in self.kana_variants:
-                variants = self.kana_variants[char]
-                pattern_parts.append(f'[{"".join(variants)}]')
-            else:
-                pattern_parts.append(re.escape(char))
-
-        overlap_pattern = r'.*?'.join(pattern_parts)
-        full_pattern = r'^.*?' + overlap_pattern
-
-        logger.opt(colors=True).debug("<magenta>Cut regex: '{}'</>", full_pattern)
-
-        match = re.search(full_pattern, current_line)
-        if match:
-            cut_position = match.end()
-            return current_line[cut_position:]
-
-        return current_line
-
-    def order_paragraphs_and_lines(self, ocr_result, filter_text):
-        if self.debug_filtering:
-            for p in ocr_result.paragraphs:
-                lines_repr = []
-                for line in p.lines:
-                    line_text = self.get_line_text(line)
-                    if line.writing_direction:
-                        lines_repr.append(f'{line_text} writing_direction: {line.writing_direction}')
-                    else:
-                        lines_repr.append(line_text)
-                logger.opt(colors=True).debug("<red>Engine paragraph: '{}' writing_direction: '{}'</>", lines_repr, p.writing_direction)
-
-        # Wrap lines into dicts with extra metadata needed for reordering
-        lines = self._create_line_dicts(ocr_result, filter_text)
-        if not lines:
-            final_paragraphs = []
-        else:
-            # Create new paragraphs
-            paragraphs = self._create_paragraphs_from_lines(lines)
-
-            # Optionally merge very close paragraphs
-            merged_paragraphs = self._merge_close_paragraphs(paragraphs)
-
-            # Group paragraphs into rows
-            rows = self._group_paragraphs_into_rows(merged_paragraphs)
-
-            # Reorder paragraphs in each row
-            reordered_rows = self._reorder_paragraphs_in_rows(rows)
-
-            # Order rows from top to bottom and flatten
-            final_paragraphs = self._flatten_rows_to_paragraphs(reordered_rows)
-
-        return OcrResult(
-            image_properties=ocr_result.image_properties,
-            engine_capabilities=ocr_result.engine_capabilities,
-            paragraphs=final_paragraphs
-        )
-
-    def _create_line_dicts(self, ocr_result, filter_text):
-        lines = []
-        for paragraph in ocr_result.paragraphs:
-            for line in paragraph.lines:
-                if line.text is None:
-                    line.text = self.get_line_text(line)
-                if not line.text.strip():
-                    continue
-
-                normalized_text = ''.join(self.cj_regex.findall(line.text))
-                has_jp_text = normalized_text != ''
-                has_kanji = has_jp_text and self.kanji_regex.search(normalized_text)
-
-                if filter_text:
-                    if self.language == 'ja':
-                        if not has_jp_text:
-                            continue
-                    elif self.language == 'zh':
-                        if not has_kanji:
-                            continue
-                    else:
-                        normalized_text = self.regex.search(line.text)
-                        if not normalized_text:
-                            continue
-
-                if line.writing_direction:
-                    is_vertical = line.writing_direction == 'TOP_TO_BOTTOM'
-                    is_rtl = line.writing_direction == 'RIGHT_TO_LEFT'
-                elif paragraph.writing_direction:
-                    is_vertical = paragraph.writing_direction == 'TOP_TO_BOTTOM'
-                    is_rtl = paragraph.writing_direction == 'RIGHT_TO_LEFT'
-                else:
-                    is_vertical = self._is_line_vertical(line, ocr_result.image_properties)
-                    is_rtl = (not is_vertical) and self.language in ('ar', 'he')
-
-                line_dimension = line.bounding_box.height if is_vertical else line.bounding_box.width
-                char_count = len(line.text)
-                character_size = line_dimension / char_count
-
-                lines.append({
-                    'line_obj': line,
-                    'is_vertical': is_vertical,
-                    'is_rtl': is_rtl,
-                    'character_size': character_size,
-                    'has_jp_text': has_jp_text,
-                    'has_kanji': has_kanji,
-                    'is_furigana': False,
-                    'paragraph_id': None
-                })
-
-        return lines
-
-    def _create_paragraphs_from_lines(self, lines):
-        grouped = set()
-        all_paragraphs = []
-
-        def _group_lines(is_vertical, is_rtl):
-            indices = [
-                i for i, line in enumerate(lines)
-                if (line['is_vertical'] in (is_vertical, None))
-                and (line['is_rtl'] == is_rtl)
-                and i not in grouped
-            ]
-
-            if len(indices) < 2:
-                return
-
-            if is_vertical:
-                get_start = lambda l: l['line_obj'].bounding_box.top
-                get_end = lambda l: l['line_obj'].bounding_box.bottom
-            elif is_rtl:
-                get_start = lambda l: l['line_obj'].bounding_box.right
-                get_end = lambda l: l['line_obj'].bounding_box.left
-            else:
-                get_start = lambda l: l['line_obj'].bounding_box.left
-                get_end = lambda l: l['line_obj'].bounding_box.right
-
-            components = self._find_connected_components(
-                items=[lines[i] for i in indices],
-                should_connect=lambda l1, l2: self._should_group_in_same_paragraph(l1, l2, is_vertical),
-                get_start_coord=get_start,
-                get_end_coord=get_end
-            )
-
-            for component in components:
-                if len(component) > 1:
-                    original_indices = [indices[i] for i in component]
-                    paragraph_lines = [lines[i] for i in original_indices]
-                    new_paragraph = self._create_paragraph_from_lines(paragraph_lines, is_vertical, False)
-                    all_paragraphs.append(new_paragraph)
-                    grouped.update(original_indices)
-
-        _group_lines(True, False)
-        _group_lines(False, True)
-        _group_lines(False, False)
-
-        # Create paragraphs out of ungrouped lines
-        ungrouped_lines = [line for i, line in enumerate(lines) if i not in grouped]
-        for line in ungrouped_lines:
-            new_paragraph = self._create_paragraph_from_lines([line], None, False)
-            all_paragraphs.append(new_paragraph)
-
-        return all_paragraphs
-
-    def _create_paragraph_from_lines(self, lines, is_vertical, merging_step):
-        if len(lines) > 1:
-            if is_vertical:
-                lines = sorted(lines, key=lambda x: x['line_obj'].bounding_box.right, reverse=True)
-            else:
-                lines = sorted(lines, key=lambda x: x['line_obj'].bounding_box.top)
-
-            lines = self._merge_overlapping_lines(lines, is_vertical)
-
-            if not merging_step and self.furigana_filter:
-                lines = self._furigana_filter(lines, is_vertical)
-
-            line_objs = [l['line_obj'] for l in lines]
-
-            left = min(l.bounding_box.left for l in line_objs)
-            right = max(l.bounding_box.right for l in line_objs)
-            top = min(l.bounding_box.top for l in line_objs)
-            bottom = max(l.bounding_box.bottom for l in line_objs)
-
-            new_bbox = BoundingBox(
-                center_x=(left + right) / 2,
-                center_y=(top + bottom) / 2,
-                width=right - left,
-                height=bottom - top
-            )
-
-            writing_direction = 'TOP_TO_BOTTOM' if is_vertical else ('RIGHT_TO_LEFT' if lines[0]['is_rtl'] else 'LEFT_TO_RIGHT')
-        else:
-            line_objs = [lines[0]['line_obj']]
-            new_bbox = lines[0]['line_obj'].bounding_box
-            writing_direction = 'TOP_TO_BOTTOM' if lines[0]['is_vertical'] else ('RIGHT_TO_LEFT' if lines[0]['is_rtl'] else 'LEFT_TO_RIGHT')
-
-        paragraph = Paragraph(
-            bounding_box=new_bbox,
-            lines=line_objs,
-            writing_direction=writing_direction
-        )
-
-        if not merging_step:
-            if is_vertical:
-                largest_line = max(lines, key=lambda x: x['line_obj'].bounding_box.width)
-            else:
-                largest_line = max(lines, key=lambda x: x['line_obj'].bounding_box.height)
-
-            return {
-                'paragraph_obj': paragraph,
-                'character_size': largest_line['character_size']
-            }
-
-        paragraph_ids = [line['paragraph_id'] for line in lines if line['paragraph_id'] is not None]
-        if len(set(paragraph_ids)) <= 1:
-            return paragraph
-        return None
-
-    def _should_group_in_same_paragraph(self, line1, line2, is_vertical):
-        bbox1 = line1['line_obj'].bounding_box
-        bbox2 = line2['line_obj'].bounding_box
-
-        character_size = max(line1['character_size'], line2['character_size'])
-
-        if is_vertical:
-            horizontal_distance = self._calculate_horizontal_distance(bbox1, bbox2)
-            line_width = max(bbox1.width, bbox2.width)
-
-            if not (horizontal_distance < line_width * 2):
-                return False
-
-            if (bbox1.top - bbox2.top) < (2 * character_size):
-                return True
-        else:
-            vertical_distance = self._calculate_vertical_distance(bbox1, bbox2)
-            max_line_height = max(bbox1.height, bbox2.height)
-
-            if not (vertical_distance < max_line_height * 2):
-                return False
-
-            if line1['is_rtl']:
-                coord1 = bbox2.right
-                coord2 = bbox1.right
-            else:
-                coord1 = bbox1.left
-                coord2 = bbox2.left
-
-            if (coord1 - coord2) < (2 * character_size):
-                return True
-
-            if self.support_center_aligned_text:
-                horizontal_overlap = self._check_horizontal_overlap(bbox1, bbox2)
-                if horizontal_overlap > 0.9:
-                    return True
-
-        if len(self._furigana_filter([line1, line2], is_vertical)) == 1:
-            line1['is_furigana'] = True
-            return True
-
-        return False
-
-    def _merge_overlapping_lines(self, lines, is_vertical):
-        if len(lines) < 2:
-            return lines
-
-        merged = []
-        used_indices = set()
-
-        for i, current_line in enumerate(lines):
-            if i in used_indices:
-                continue
-
-            # Start with the current line
-            merge_group = [current_line]
-            used_indices.add(i)
-            last_line_in_group = current_line
-
-            # Check subsequent lines in order
-            for j, candidate_line in enumerate(lines[i+1:], i+1):
-                if j in used_indices:
-                    continue
-
-                # Only check if candidate should merge with the last line in our current group
-                if self._should_merge_lines(last_line_in_group, candidate_line, is_vertical):
-                    merge_group.append(candidate_line)
-                    used_indices.add(j)
-                    last_line_in_group = candidate_line  # Update last line for next comparison
-
-            # Merge all lines in the group into one
-            if len(merge_group) > 1:
-                merged_line = self._merge_multiple_lines(merge_group, is_vertical)
-                merged.append(merged_line)
-                if self.debug_filtering:
-                    logger.opt(colors=True).debug("<green>Merged lines: '{}' vertical: '{}'</>", [line['line_obj'].text for line in merge_group], is_vertical)
-            else:
-                merged.append(current_line)
-
-        return merged
-
-    def _merge_multiple_lines(self, lines, is_vertical):
-        is_rtl = lines[0]['is_rtl']
-
-        if is_vertical:
-            # Sort lines by y-coordinate (top to bottom)
-            sort_key = lambda line: line['line_obj'].bounding_box.center_y
-            reverse_sort = False
-        else:
-            # Sort lines by x-coordinate (right to left if RTL, else left to right)
-            sort_key = lambda line: line['line_obj'].bounding_box.center_x
-            reverse_sort = is_rtl
-
-        lines = sorted(lines, key=sort_key, reverse=reverse_sort)
-
-        text_sorted = ''
-        words_sorted = []
-        bboxes = []
-        no_space_size = 0.0
-        has_jp_text = False
-        has_kanji = False
-        is_furigana = False
-        for line in lines:
-            text_sorted += line['line_obj'].text
-            words_sorted.extend(line['line_obj'].words)
-            bboxes.append(line['line_obj'].bounding_box)
-            line_dimension = line['line_obj'].bounding_box.height if is_vertical else line['line_obj'].bounding_box.width
-            no_space_size += line_dimension
-            if line['has_jp_text']:
-                has_jp_text = True
-            if line['is_furigana'] and not has_kanji:
-                is_furigana = True
-            if line['has_kanji']:
-                is_furigana = False
-                has_kanji = True
-        character_size = no_space_size / len(text_sorted)
-
-        left = min(bbox.left for bbox in bboxes)
-        right = max(bbox.right for bbox in bboxes)
-        top = min(bbox.top for bbox in bboxes)
-        bottom = max(bbox.bottom for bbox in bboxes)
-
-        new_bbox = BoundingBox(
-            center_x=(left + right) / 2,
-            center_y=(top + bottom) / 2,
-            width=right - left,
-            height=bottom - top
-        )
-
-        # Create new merged line
-        merged_line = Line(
-            bounding_box=new_bbox,
-            words=words_sorted,
-            text=text_sorted
-        )
-
-        return {
-            'line_obj': merged_line,
-            'is_vertical': is_vertical,
-            'is_rtl': is_rtl,
-            'character_size': character_size,
-            'has_jp_text': has_jp_text,
-            'has_kanji': has_kanji,
-            'is_furigana': is_furigana,
-            'paragraph_id': None
-        }
-
-    def _should_merge_lines(self, line1, line2, is_vertical):
-        bbox1 = line1['line_obj'].bounding_box
-        bbox2 = line2['line_obj'].bounding_box
-
-        if is_vertical:
-            horizontal_overlap = self._check_horizontal_overlap(bbox1, bbox2)
-            vertical_overlap = self._check_vertical_overlap(bbox1, bbox2)
-
-            return horizontal_overlap > 0.8 and vertical_overlap < 0.4
-
-        else:
-            vertical_overlap = self._check_vertical_overlap(bbox1, bbox2)
-            horizontal_overlap = self._check_horizontal_overlap(bbox1, bbox2)
-
-            return vertical_overlap > 0.8 and horizontal_overlap < 0.4
-
-    def _furigana_filter(self, lines, is_vertical):
-        filtered_lines = []
-        for i, line in enumerate(lines):
-            if i >= len(lines) - 1:
-                filtered_lines.append(line)
-                continue
-
-            next_line = lines[i + 1]
-
-            if not (line['has_jp_text'] and next_line['has_jp_text']):
-                filtered_lines.append(line)
-                continue
-            if line['has_kanji']:
-                filtered_lines.append(line)
-                continue
-            if not next_line['has_kanji']:
-                filtered_lines.append(line)
-                continue
-            if next_line['is_furigana']:
-                filtered_lines.append(line)
-                continue
-            if line['is_furigana']:
-                continue
-
-            current_line_text = line['line_obj'].text
-            current_line_bbox = line['line_obj'].bounding_box
-            next_line_text = next_line['line_obj'].text
-            next_line_bbox = next_line['line_obj'].bounding_box
-
-            logger.opt(colors=True).debug("<magenta>Furigana check line: '{}' against line: '{}' vertical: '{}'</>", current_line_text, next_line_text, is_vertical)
-
-            if is_vertical:
-                min_h_distance = abs(next_line_bbox.width - current_line_bbox.width) / 2
-                max_h_distance = next_line_bbox.width + (current_line_bbox.width / 2)
-                min_v_overlap = 0.4
-
-                horizontal_distance = current_line_bbox.center_x - next_line_bbox.center_x
-                vertical_overlap = self._check_vertical_overlap(current_line_bbox, next_line_bbox)
-
-                logger.opt(colors=True).debug(f"<magenta>Vertical position: min h.dist '{min_h_distance:.4f}' max h.dist '{max_h_distance:.4f}' h.dist '{horizontal_distance:.4f}' v.overlap '{vertical_overlap:.4f}'</>")
-
-                passed_position_check = min_h_distance < horizontal_distance < max_h_distance and vertical_overlap > min_v_overlap
-            else:
-                min_v_distance = abs(next_line_bbox.height - current_line_bbox.height) / 2
-                max_v_distance = next_line_bbox.height + (current_line_bbox.height / 2)
-                min_h_overlap = 0.4
-
-                vertical_distance = next_line_bbox.center_y - current_line_bbox.center_y
-                horizontal_overlap = self._check_horizontal_overlap(current_line_bbox, next_line_bbox)
-
-                logger.opt(colors=True).debug(f"<magenta>Horizontal position: min v.dist '{min_v_distance:.4f}' max v.dist '{max_v_distance:.4f}' v.dist '{vertical_distance:.4f}' h.overlap '{horizontal_overlap:.4f}'</>")
-
-                passed_position_check = min_v_distance < vertical_distance < max_v_distance and horizontal_overlap > min_h_overlap
-
-            if not passed_position_check:
-                filtered_lines.append(line)
-                continue
-
-            if is_vertical:
-                height_threshold = next_line['character_size'] * 0.85
-                passed_size_check = line['character_size'] < height_threshold
-                logger.opt(colors=True).debug(f"<magenta>Vertical height: kanji '{next_line['character_size']:.4f}' kana '{line['character_size']:.4f}' max kana '{height_threshold:.4f}'</>")
-            else:
-                height_threshold = next_line_bbox.height * 0.85
-                passed_size_check = current_line_bbox.height < height_threshold
-                logger.opt(colors=True).debug(f"<magenta>Horizontal height: kanji '{next_line_bbox.height:.4f}' kana '{current_line_bbox.height:.4f}' max kana '{height_threshold:.4f}'</>")
-
-            if not passed_size_check:
-                filtered_lines.append(line)
-                continue
-
-            logger.opt(colors=True).debug("<yellow>Detected furigana line: '{}' next to line: '{}'</>", current_line_text, next_line_text)
-
-        return filtered_lines
-
-    def _merge_close_paragraphs(self, paragraphs):
-        if (not self.merge_close_paragraphs) or len(paragraphs) < 2:
-            return [p['paragraph_obj'] for p in paragraphs]
-
-        merged_paragraphs = []
-
-        def _merge_paragraphs(is_vertical):
-            indices = [i for i, paragraph in enumerate(paragraphs) if ((paragraph['paragraph_obj'].writing_direction == 'TOP_TO_BOTTOM') == is_vertical)]
-
-            if len(indices) == 0:
-                return
-            if len(indices) == 1:
-                merged_paragraphs.append(paragraphs[indices[0]]['paragraph_obj'])
-                return
-
-            if is_vertical:
-                get_start = lambda p: p['paragraph_obj'].bounding_box.left
-                get_end = lambda p: p['paragraph_obj'].bounding_box.right
-            else:
-                get_start = lambda p: p['paragraph_obj'].bounding_box.top
-                get_end = lambda p: p['paragraph_obj'].bounding_box.bottom
-
-            components = self._find_connected_components(
-                items=[paragraphs[i] for i in indices],
-                should_connect=lambda p1, p2: self._should_merge_close_paragraphs(p1, p2, is_vertical),
-                get_start_coord=get_start,
-                get_end_coord=get_end
-            )
-
-            for component in components:
-                original_indices = [indices[i] for i in component]
-                if len(component) == 1:
-                    merged_paragraphs.append(paragraphs[original_indices[0]]['paragraph_obj'])
-                else:
-                    component_paragraphs = [paragraphs[i] for i in original_indices]
-                    if self.debug_filtering:
-                        logger.opt(colors=True).debug("<green>Trying to merge paragraphs vertical: '{}'</>", is_vertical)
-                        for p in component_paragraphs:
-                            logger.opt(colors=True).debug("<green>    Paragraph: '{}'</>", [line.text for line in p['paragraph_obj'].lines])
-                    merged_paragraph = self._merge_multiple_paragraphs(component_paragraphs, is_vertical)
-                    if merged_paragraph:
-                        if self.debug_filtering:
-                            logger.opt(colors=True).debug('<green>Merged paragraphs!</>', is_vertical)
-                        merged_paragraphs.append(merged_paragraph)
-                    else:
-                        merged_paragraphs.extend([p['paragraph_obj'] for p in component_paragraphs])
-
-        _merge_paragraphs(True)
-        _merge_paragraphs(False)
-
-        return merged_paragraphs
-
-    def _should_merge_close_paragraphs(self, paragraph1, paragraph2, is_vertical):
-        bbox1 = paragraph1['paragraph_obj'].bounding_box
-        bbox2 = paragraph2['paragraph_obj'].bounding_box
-
-        character_size = max(paragraph1['character_size'], paragraph2['character_size'])
-
-        if is_vertical:
-            vertical_distance = self._calculate_vertical_distance(bbox1, bbox2)
-            horizontal_overlap = self._check_horizontal_overlap(bbox1, bbox2)
-
-            return vertical_distance <= 2 * character_size and horizontal_overlap > 0.9
-        else:
-            if paragraph1['paragraph_obj'].writing_direction != paragraph2['paragraph_obj'].writing_direction:
-                return False
-
-            horizontal_distance = self._calculate_horizontal_distance(bbox1, bbox2)
-            vertical_overlap = self._check_vertical_overlap(bbox1, bbox2)
-
-            return horizontal_distance <= 3 * character_size and vertical_overlap > 0.9
-
-    def _merge_multiple_paragraphs(self, paragraphs, is_vertical):
-        merged_lines = []
-        paragraph_id = 0
-        for p in paragraphs:
-            paragraph_id += 1
-            for line in p['paragraph_obj'].lines:
-                merged_lines.append({
-                    'line_obj': line,
-                    'is_vertical': is_vertical,
-                    'is_rtl': p['paragraph_obj'].writing_direction == 'RIGHT_TO_LEFT',
-                    'character_size': 0.0,
-                    'has_jp_text': False,
-                    'has_kanji': False,
-                    'is_furigana': False,
-                    'paragraph_id': paragraph_id
-                })
-
-        return self._create_paragraph_from_lines(merged_lines, is_vertical, True)
-
-    def _group_paragraphs_into_rows(self, paragraphs):
-        if len(paragraphs) < 2:
-            is_vertical_or_rtl = paragraphs[0].writing_direction != 'LEFT_TO_RIGHT'
-            return [{'paragraphs': paragraphs, 'is_vertical_or_rtl': is_vertical_or_rtl}]
-
-        components = self._find_connected_components(
-            items=paragraphs,
-            should_connect=lambda p1, p2: self._check_vertical_overlap(p1.bounding_box, p2.bounding_box) > 0.2,
-            get_start_coord=lambda p: p.bounding_box.top,
-            get_end_coord=lambda p: p.bounding_box.bottom
-        )
-
-        rows = []
-        for component in components:
-            row_paragraphs = [paragraphs[i] for i in component]
-            vertical_or_rtl_count = sum(1 for p in row_paragraphs if p.writing_direction != 'LEFT_TO_RIGHT')
-            is_vertical_or_rtl = vertical_or_rtl_count * 2 >= len(row_paragraphs)
-
-            rows.append({
-                'paragraphs': row_paragraphs,
-                'is_vertical_or_rtl': is_vertical_or_rtl
-            })
-
-        return rows
-
-    def _reorder_paragraphs_in_rows(self, rows):
-        reordered_rows = []
-
-        for row in rows:
-            paragraphs = row['paragraphs']
-            is_vertical_or_rtl = row['is_vertical_or_rtl']
-
-            if len(paragraphs) < 2:
-                reordered_rows.append(row)
-                continue
-
-            # Sort paragraphs by x-coordinate (left edge)
-            paragraphs_sorted = sorted(paragraphs, key=lambda p: p.bounding_box.left)
-
-            if is_vertical_or_rtl:
-                # Reverse the entire order for predominantly vertical rows
-                paragraphs_sorted.reverse()
-
-            # Further reorder contiguous blocks with different orientation
-            final_order = self._reorder_mixed_orientation_blocks(paragraphs_sorted, is_vertical_or_rtl)
-
-            reordered_rows.append({
-                'paragraphs': final_order,
-                'is_vertical_or_rtl': is_vertical_or_rtl
-            })
-
-        return reordered_rows
-
-    def _reorder_mixed_orientation_blocks(self, paragraphs, row_is_vertical_or_rtl):
-        if len(paragraphs) < 2:
-            return paragraphs
-
-        result = []
-        current_block = [paragraphs[0]]
-        current_orientation = paragraphs[0].writing_direction != 'LEFT_TO_RIGHT'
-
-        for para in paragraphs[1:]:
-            para_orientation = para.writing_direction != 'LEFT_TO_RIGHT'
-
-            if para_orientation == current_orientation:
-                current_block.append(para)
-            else:
-                # Process the completed block
-                if current_orientation != row_is_vertical_or_rtl:
-                    # Reverse blocks that don't match row orientation
-                    current_block.reverse()
-                result.extend(current_block)
-
-                # Start new block
-                current_block = [para]
-                current_orientation = para_orientation
-
-        # Process the last block
-        if current_orientation != row_is_vertical_or_rtl:
-            current_block.reverse()
-        result.extend(current_block)
-
-        return result
-
-    def _flatten_rows_to_paragraphs(self, rows):
-        rows_sorted = sorted(rows, key=lambda r: min(p.bounding_box.top for p in r['paragraphs']))
-
-        if self.debug_filtering:
-            for r in rows_sorted:
-                logger.opt(colors=True).debug("<green>Row vertical_or_rtl: '{}'</>", r['is_vertical_or_rtl'])
-                for p in r['paragraphs']:
-                    logger.opt(colors=True).debug("<green>    Paragraph: '{}' writing_direction: '{}'</>", [line.text for line in p.lines], p.writing_direction)
-
-        all_paragraphs = []
-        for row in rows_sorted:
-            all_paragraphs.extend(row['paragraphs'])
-
-        return all_paragraphs
-
-    def _calculate_horizontal_distance(self, bbox1, bbox2):
-        if bbox1.right < bbox2.left:
-            return bbox2.left - bbox1.right
-        elif bbox2.right < bbox1.left:
-            return bbox1.left - bbox2.right
-        else:
-            return 0.0
-
-    def _calculate_vertical_distance(self, bbox1, bbox2):
-        if bbox1.bottom < bbox2.top:
-            return bbox2.top - bbox1.bottom
-        elif bbox2.bottom < bbox1.top:
-            return bbox1.top - bbox2.bottom
-        else:
-            return 0.0
-
-    def _is_line_vertical(self, line, image_properties):
-        # For very short lines (less than 3 characters), undefined orientation
-        if len(line.text) < 3:
-            return None
-
-        bbox = line.bounding_box
-        pixel_width = bbox.width * image_properties.width
-        pixel_height = bbox.height * image_properties.height
-
-        aspect_ratio = pixel_width / pixel_height
-        return aspect_ratio < 0.8
-
-    def _check_horizontal_overlap(self, bbox1, bbox2):
-        left1 = bbox1.left
-        right1 = bbox1.right
-        left2 = bbox2.left
-        right2 = bbox2.right
-
-        overlap_left = max(left1, left2)
-        overlap_right = min(right1, right2)
-
-        if overlap_right <= overlap_left:
-            return 0.0
-
-        overlap_width = overlap_right - overlap_left
-        smaller_width = min(bbox1.width, bbox2.width)
-
-        return overlap_width / smaller_width if smaller_width > 0 else 0.0
-
-    def _check_vertical_overlap(self, bbox1, bbox2):
-        top1 = bbox1.top
-        bottom1 = bbox1.bottom
-        top2 = bbox2.top
-        bottom2 = bbox2.bottom
-
-        overlap_top = max(top1, top2)
-        overlap_bottom = min(bottom1, bottom2)
-
-        if overlap_bottom <= overlap_top:
-            return 0.0
-
-        overlap_height = overlap_bottom - overlap_top
-        smaller_height = min(bbox1.height, bbox2.height)
-
-        return overlap_height / smaller_height if smaller_height > 0 else 0.0
-
-    def _find_connected_components(self, items, should_connect, get_start_coord, get_end_coord):
-        # Build graph using sweep-line algorithm
-        graph = {i: [] for i in range(len(items))}
-
-        # Sort items by appropriate coordinate
-        first_start = get_start_coord(items[0])
-        first_end = get_end_coord(items[0])
-        is_reverse_sweep = first_start > first_end
-
-        sorted_items = sorted(
-            [(i, items[i]) for i in range(len(items))],
-            key=lambda x: get_start_coord(x[1]),
-            reverse=is_reverse_sweep
-        )
-
-        active_items = []  # (index, item, end_coordinate)
-
-        for original_idx, item in sorted_items:
-            current_start = get_start_coord(item)
-            line_end = get_end_coord(item)
-
-            # Remove items that are no longer overlapping
-            if is_reverse_sweep:
-                active_items = [
-                    (active_idx, active_item, active_end)
-                    for active_idx, active_item, active_end in active_items
-                    if active_end < current_start
-                ]
-            else:
-                active_items = [
-                    (active_idx, active_item, active_end)
-                    for active_idx, active_item, active_end in active_items
-                    if active_end > current_start
-                ]
-
-            # Check current item against all active items
-            for active_idx, active_item, _ in active_items:
-                if should_connect(item, active_item):
-                    graph[original_idx].append(active_idx)
-                    graph[active_idx].append(original_idx)
-
-            # Add current item to active list
-            active_items.append((original_idx, item, line_end))
-
-        # Find connected components using BFS
-        visited = set()
-        connected_components = []
-
-        for i in range(len(items)):
-            if i not in visited:
-                component = []
-                queue = collections.deque([i])
-                visited.add(i)
-                while queue:
-                    node = queue.popleft()
-                    component.append(node)
-                    for neighbor in graph[node]:
-                        if neighbor not in visited:
-                            visited.add(neighbor)
-                            queue.append(neighbor)
-                connected_components.append(component)
-
-        return connected_components
-
-    def _create_changed_regions_image(self, pil_image, changed_lines, pil_image_2, changed_lines_2, margin=5):
-        def crop_image(image, lines):
-            img_width, img_height = image.size
-
-            regions = []
-            for line in lines:
-                bbox = line.bounding_box
-                x1 = (bbox.center_x - bbox.width/2) * img_width - margin
-                y1 = (bbox.center_y - bbox.height/2) * img_height - margin
-                x2 = (bbox.center_x + bbox.width/2) * img_width + margin
-                y2 = (bbox.center_y + bbox.height/2) * img_height + margin
-
-                x1 = max(0, int(x1))
-                y1 = max(0, int(y1))
-                x2 = min(img_width, int(x2))
-                y2 = min(img_height, int(y2))
-
-                if x2 > x1 and y2 > y1:
-                    regions.append((x1, y1, x2, y2))
-
-            if not regions:
-                return None
-
-            overall_x1 = min(x1 for x1, y1, x2, y2 in regions)
-            overall_y1 = min(y1 for x1, y1, x2, y2 in regions)
-            overall_x2 = max(x2 for x1, y1, x2, y2 in regions)
-            overall_y2 = max(y2 for x1, y1, x2, y2 in regions)
-
-            return image.crop((overall_x1, overall_y1, overall_x2, overall_y2))
-
-        # Handle the case where changed_lines is empty and previous_result is provided
-        if (not pil_image) and pil_image_2:
-            cropped_2 = crop_image(pil_image_2, changed_lines_2)
-            return cropped_2
-
-        # Handle the case where both current and previous results are present
-        elif pil_image and pil_image_2:
-            # Crop both images
-            cropped_1 = crop_image(pil_image, changed_lines)
-            cropped_2 = crop_image(pil_image_2, changed_lines_2)
-
-            if cropped_1 is None and cropped_2 is None:
-                return None
-            elif cropped_1 is None:
-                return cropped_2
-            elif cropped_2 is None:
-                return cropped_1
-
-            # Stitch vertically with previous_result on top
-            total_width = max(cropped_1.width, cropped_2.width)
-            total_height = cropped_1.height + cropped_2.height
-
-            # Create a new image with white background
-            stitched_image = Image.new('RGB', (total_width, total_height), 'white')
-
-            # Paste previous (top) and current (bottom) images, centered horizontally
-            prev_x_offset = (total_width - cropped_2.width) // 2
-            stitched_image.paste(cropped_2, (prev_x_offset, 0))
-
-            curr_x_offset = (total_width - cropped_1.width) // 2
-            stitched_image.paste(cropped_1, (curr_x_offset, cropped_2.height))
-
-            return stitched_image
-        elif pil_image:
-            return crop_image(pil_image, changed_lines)
-        else:
-            return None
-
-
-class OBSScreenshotThread(threading.Thread):
-    def __init__(self):
-        super().__init__(daemon=True)
-        self.client = None
-        self.last_connection_timestamp = time.monotonic()
-        self.host = config.get_general('obs_host')
-        self.port = config.get_general('obs_port')
-        self.password = config.get_general('obs_password')
-        self.quality = config.get_general('obs_quality')
-        self.img_format = 'png' if self.quality == -1 else 'jpeg'
-        self.quality = None if self.quality == -1 else self.quality
-
-        self.source_override = config.get_general('obs_source_override')
-        if self.source_override == '':
-            self.source_override = None
-            self.is_current_preview_scene = False
-        elif self.source_override == 'preview':
-            self.source_override = None
-            self.is_current_preview_scene = True
-
-    def connect_obs(self, init, connect_immediately):
-        if self.client:
-            try:
-                self.client.get_version()
-                return False
-            except obs.error.OBSSDKError as e:
-                if hasattr(e, 'code') and e.code == 207: # OBS still loading
-                    return False
-                pass
-            except:
-                pass
-
-        timestamp = time.monotonic()
-        if (not connect_immediately) and (timestamp - self.last_connection_timestamp <= 1):
-            return False
-        self.last_connection_timestamp = timestamp
-
-        try:
-            self.client = obs.ReqClient(host=self.host, port=self.port, password=self.password)
-        except obs.error.OBSSDKError as e:
-            if str(e).startswith('failed to identify client'):
-                exit_with_error(f'Failed to authenticate to OBS at {self.host}:{self.port}')
-        except:
-            if init or self.client:
-                logger.warning(f'Failed to connect to OBS at {self.host}:{self.port}')
-            self.client = None
-            return False
-        logger.info(f'Connected to OBS at {self.host}:{self.port}')
-        return True
-
-    def get_source(self, warn):
-        if self.source_override:
-            return self.source_override
-        try:
-            if not self.is_current_preview_scene:
-                return self.client.get_current_program_scene().scene_name
-            else:
-                return self.client.get_current_preview_scene().scene_name
-        except Exception as e:
-            message = f'OBS get source error: {e}'
-            if warn:
-                logger.warning(message)
-            else:
-                logger.debug(message)
-            return None
-
-    def write_result(self, result, is_combo):
-        if is_combo:
-            image_queue.put((result, True, None))
-        else:
-            periodic_screenshot_queue.put((result, None))
-
-    def take_screenshot(self, warn):
-        if not self.client:
-            return None
-
-        scene = self.get_source(warn)
-        if not scene:
-            return None
-
-        try:
-            response = self.client.get_source_screenshot(
-                name=scene, width=None, height=None, img_format=self.img_format, quality=self.quality
-            )
-
-            if response and hasattr(response, 'image_data') and response.image_data:
-                image_data = response.image_data.split(',', 1)[-1]
-                image_data = base64.b64decode(image_data)
-                img = Image.open(io.BytesIO(image_data)).convert('RGBA')
-                return img
-
-            raise ValueError('Failed to parse image')
-        except obs.error.OBSSDKError as e:
-            message = f'OBS screenshot error: {e}'
-            if hasattr(e, 'code') and e.code == 600:
-                exit_with_error(message)
-            elif warn:
-                logger.warning(message)
-            else:
-                logger.debug(message)
-        except Exception as e:
-            message = f'OBS screenshot error: {e}'
-            if warn:
-                logger.warning(message)
-            else:
-                logger.debug(message)
-        return None
-
-    def run(self):
-        self.connect_obs(True, True)
-        while not terminated.is_set():
-            try:
-                is_combo = screenshot_request_queue.get(timeout=0.5)
-            except queue.Empty:
-                continue
-
-            retry = False
-            reconnected = False
-            while True:
-                img = self.take_screenshot(is_combo and ((not retry) or reconnected))
-                if img:
-                    self.write_result(img, is_combo)
-                    break
-                else:
-                    if retry:
-                        break
-                    reconnected = self.connect_obs(False, is_combo)
-                    if not self.client:
-                        break
-                    retry = True
-
-
-class ScreenshotThread(threading.Thread):
-    def __init__(self):
-        super().__init__(daemon=True)
-        screen_capture_area = config.get_general('screen_capture_area')
-        self.coordinate_selector_combo_enabled = is_bundled or config.get_general('tray_icon') or config.get_general('coordinate_selector_combo') != ''
-        self.macos_window_tracker_instance = None
-        self.windows_window_tracker_instance = None
-        self.window_handle = None
-        self.window_active = True
-        self.window_visible = True
-        self.window_closed = False
-        self.window_size = None
-        self.current_coordinates = None
-        self.area_mask = None
-
-        try:
-            self.sct = mss.mss()
-        except mss.exception.ScreenShotError as e:
-            exit_with_error(f'Error initializing screenshots: {e}')
-
-        if screen_capture_area == '':
-            self.screencapture_mode = 0
-        elif screen_capture_area.startswith('screen_'):
-            parts = screen_capture_area.split('_')
-            if len(parts) != 2 or not parts[1].isdigit():
-                exit_with_error('Invalid screen_capture_area')
-            screen_capture_monitor = int(parts[1])
-            self.screencapture_mode = 1
-        elif len(screen_capture_area.replace('_', ',').split(',')) % 4 == 0:
-            self.screencapture_mode = 3
-        else:
-            if is_wayland:
-                self.screencapture_mode = 0
-            else:
-                self.screencapture_mode = 2
-
-        if self.coordinate_selector_combo_enabled:
-            self.launch_coordinate_picker(True, False)
-
-        if self.screencapture_mode != 2:
-            if self.screencapture_mode == 0:
-                self.launch_coordinate_picker(False, True)
-            elif self.screencapture_mode == 1:
-                mon = self.sct.monitors
-                if len(mon) <= screen_capture_monitor:
-                    exit_with_error('Invalid monitor number in screen_capture_area')
-                coord_left = mon[screen_capture_monitor]['left']
-                coord_top = mon[screen_capture_monitor]['top']
-                coord_width = mon[screen_capture_monitor]['width']
-                coord_height = mon[screen_capture_monitor]['height']
-                self.sct_params = {'left': coord_left, 'top': coord_top, 'width': coord_width, 'height': coord_height}
-                logger.info(f'Selected whole screen')
-            elif self.screencapture_mode == 3:
-                saved_rectangles = self.parse_saved_coordinates(screen_capture_area, False)
-                if len(saved_rectangles) == 0:
-                    exit_with_error('Invalid coordinate set(s) in screen_capture_area')
-                elif len(saved_rectangles) == 1:
-                    x1, y1, x2, y2 = saved_rectangles[0]['coordinates']
-                    display_rectangles = f'{x1},{y1},{x2},{y2}'
-                else:
-                    x1, y1, x2, y2 = self.find_minimum_rectangle(saved_rectangles)
-                    self.area_mask = self.generate_mask((x1, y1, x2, y2), saved_rectangles)
-                    display_rectangles = '_'.join([','.join(map(str, r['coordinates'])) for r in saved_rectangles])
-
-                logger.info(f'Selected coordinates: {display_rectangles}')
-                self.current_coordinates = saved_rectangles
-                self.sct_params = {'left': x1, 'top': y1, 'width': x2 - x1, 'height': y2 - y1}
-        else:
-            self.screen_capture_only_active_windows = config.get_general('screen_capture_only_active_windows')
-            self.window_area_coordinates = None
-
-            if sys.platform == 'darwin':
-                if config.get_general('screen_capture_old_macos_api') or int(platform.mac_ver()[0].split('.')[0]) < 14:
-                    self.old_macos_screenshot_api = True
-                else:
-                    self.old_macos_screenshot_api = False
-                    self.window_stream_configuration = None
-                    self.window_content_filter = None
-                    self.screencapturekit_queue = queue.Queue()
-                    CGMainDisplayID()
-                window_list = CGWindowListCopyWindowInfo(kCGWindowListExcludeDesktopElements, kCGNullWindowID)
-                window_titles = []
-                window_handles = []
-                window_index = None
-                for i, window in enumerate(window_list):
-                    window_title = window.get(kCGWindowName, '')
-                    if psutil.Process(window['kCGWindowOwnerPID']).name() not in ('Terminal', 'iTerm2'):
-                        window_titles.append(window_title)
-                        window_handles.append(window['kCGWindowNumber'])
-
-                if screen_capture_area in window_titles:
-                    window_index = window_titles.index(screen_capture_area)
-                else:
-                    for t in window_titles:
-                        if screen_capture_area in t:
-                            window_index = window_titles.index(t)
-                            break
-
-                if not window_index:
-                    exit_with_error('"screen_capture_area" must be empty, "screen_N" where N is a screen number starting from 1, one or more sets of rectangle coordinates, or a window name')
-
-                self.window_handle = window_handles[window_index]
-                window_title = window_titles[window_index]
-
-                if self.screen_capture_only_active_windows:
-                    self.macos_window_tracker_instance = threading.Thread(target=self.macos_window_tracker)
-                    self.macos_window_tracker_instance.start()
-                logger.info(f'Selected window: {window_title}')
-            elif sys.platform == 'win32':
-                ctypes.windll.shcore.SetProcessDpiAwareness(2)
-                self.window_handle, window_title = self.get_windows_window_handle(screen_capture_area)
-
-                if not self.window_handle:
-                    exit_with_error('"screen_capture_area" must be empty, "screen_N" where N is a screen number starting from 1, one or more sets of rectangle coordinates, or a window name')
-
-                self.window_dpi = self.get_windows_window_dpi()
-                self.window_visible = not win32gui.IsIconic(self.window_handle)
-                self.windows_window_mfc_dc = None
-                self.windows_window_save_dc = None
-                self.windows_window_save_bitmap = None
-
-                self.windows_window_tracker_instance = threading.Thread(target=self.windows_window_tracker)
-                self.windows_window_tracker_instance.start()
-                logger.info(f'Selected window: {window_title}')
-            else:
-                exit_with_error('Window capture is only currently supported on Windows, macOS and Linux + Wayland')
-
-            screen_capture_window_area = config.get_general('screen_capture_window_area')
-            if screen_capture_window_area != 'window':
-                if screen_capture_window_area == '':
-                    self.launch_coordinate_picker(False, False)
-                elif len(screen_capture_window_area.replace('_', ',').split(',')) % 4 == 0:
-                    saved_rectangles = self.parse_saved_coordinates(screen_capture_window_area, True)
-                    if len(saved_rectangles) == 0:
-                        exit_with_error('Invalid coordinate set(s) in screen_capture_window_area')
-                    elif len(saved_rectangles) == 1:
-                        x1, y1, x2, y2 = saved_rectangles[0]['coordinates']
-                        display_rectangles = f'{x1},{y1},{x2},{y2}'
-                    else:
-                        x1, y1, x2, y2 = self.find_minimum_rectangle(saved_rectangles)
-                        self.area_mask = self.generate_mask((x1, y1, x2, y2), saved_rectangles)
-                        display_rectangles = '_'.join([','.join(map(str, r['coordinates'])) for r in saved_rectangles])
-
-                    logger.info(f'Selected window coordinates: {display_rectangles}')
-                    self.current_coordinates = saved_rectangles
-                    self.window_area_coordinates = (x1, y1, x2, y2)
-                else:
-                    exit_with_error('"screen_capture_window_area" must be empty, "window" for the whole window, one or more sets of rectangle coordinates')
-
-    def parse_saved_coordinates(self, saved_coordinates, is_window):
-        result = []
-        coordinate_sets = saved_coordinates.split('_')
-
-        if not is_window:
-            monitors = self.sct.monitors[1:]
-        else:
-            img, _ = self.take_screenshot(True)
-
-        for coord_set in coordinate_sets:
-            numbers = coord_set.split(',')
-
-            coord_tuple = tuple(int(num) for num in numbers)
-            found_monitor = None
-
-            if not is_window:
-                for monitor in monitors:
-                    x1_monitor = monitor['left']
-                    y1_monitor = monitor['top']
-                    x2_monitor = monitor['left'] + monitor['width']
-                    y2_monitor = monitor['top'] + monitor['height']
-                    if (x1_monitor <= coord_tuple[0] <= x2_monitor and y1_monitor <= coord_tuple[1] <= y2_monitor
-                    and x1_monitor <= coord_tuple[2] <= x2_monitor and y1_monitor <= coord_tuple[3] <= y2_monitor):
-                        found_monitor = monitor
-                        break
-                if not found_monitor:
-                    continue
-            else:
-                valid_coordinates = False
-                x1_window = 0
-                y1_window = 0
-                x2_window = 0 + img.width
-                y2_window = 0 + img.height
-                if (x1_window <= coord_tuple[0] <= x2_window and y1_window <= coord_tuple[1] <= y2_window
-                and x1_window <= coord_tuple[2] <= x2_window and y1_window <= coord_tuple[3] <= y2_window):
-                    valid_coordinates = True
-                if not valid_coordinates:
-                    continue
-
-            result.append({
-                'coordinates': coord_tuple,
-                'monitor': found_monitor
-            })
-
-        return result
-
-    def find_minimum_rectangle(self, coordinates):
-        min_x = min(r['coordinates'][0] for r in coordinates)
-        min_y = min(r['coordinates'][1] for r in coordinates)
-        max_x = max(r['coordinates'][2] for r in coordinates)
-        max_y = max(r['coordinates'][3] for r in coordinates)
-
-        return min_x, min_y, max_x, max_y
-
-    def generate_mask(self, outer_rectangle, coordinates):
-        x1_outer, y1_outer, x2_outer, y2_outer = outer_rectangle
-
-        mask = Image.new('L', (x2_outer - x1_outer, y2_outer - y1_outer), 0)
-        draw = ImageDraw.Draw(mask)
-
-        for r in coordinates:
-            x1, y1, x2, y2 = r['coordinates']
-            adj_rect = (x1 - x1_outer, y1 - y1_outer, x2 - x1_outer, y2 - y1_outer)
-            draw.rectangle(adj_rect, fill=255)
-
-        return mask
-
-    def get_windows_window_handle(self, window_title):
-        def callback(hwnd, window_title_part):
-            window_title = win32gui.GetWindowText(hwnd)
-            if window_title_part in window_title:
-                handles.append((hwnd, window_title))
-            return True
-
-        handle = win32gui.FindWindow(None, window_title)
-        if handle:
-            return (handle, window_title)
-
-        handles = []
-        win32gui.EnumWindows(callback, window_title)
-        for handle in handles:
-            _, pid = win32process.GetWindowThreadProcessId(handle[0])
-            if psutil.Process(pid).name().lower() not in ('cmd.exe', 'powershell.exe', 'windowsterminal.exe'):
-                return handle
-
-        return (None, None)
-
-    def get_windows_window_dpi(self):
-        DPI_AWARENESS_UNAWARE = 0
-        DPI_AWARENESS_PER_MONITOR_AWARE = 2
-        DPI_AWARENESS_CONTEXT_UNAWARE_GDISCALED = ctypes.c_void_p(-5)
-        dpi_awareness_context = ctypes.windll.user32.GetWindowDpiAwarenessContext(self.window_handle)
-        dpi_awareness = ctypes.windll.user32.GetAwarenessFromDpiAwarenessContext(dpi_awareness_context)
-
-        enable_manual_scaling = dpi_awareness != DPI_AWARENESS_PER_MONITOR_AWARE
-        is_gdi_scaled = False
-
-        if dpi_awareness == DPI_AWARENESS_UNAWARE:
-            is_gdi_scaled = ctypes.windll.user32.AreDpiAwarenessContextsEqual(dpi_awareness_context, DPI_AWARENESS_CONTEXT_UNAWARE_GDISCALED)
-
-        if enable_manual_scaling:
-            return (ctypes.windll.user32.GetDpiForWindow(self.window_handle), is_gdi_scaled)
-        else:
-            return False
-
-    def windows_window_tracker(self):
-        found = True
-        while not terminated.is_set():
-            found = win32gui.IsWindow(self.window_handle)
-            if not found:
-                break
-            if self.screen_capture_only_active_windows:
-                self.window_active = self.window_handle == win32gui.GetForegroundWindow()
-            self.window_visible = not win32gui.IsIconic(self.window_handle)
-            time.sleep(0.5)
-        if not found:
-            self.window_closed = True
-
-    def capture_macos_window_screenshot(self):
-        def shareable_content_completion_handler(shareable_content, error):
-            if error:
-                self.screencapturekit_queue.put(None)
-                return
-
-            target_window = None
-            for window in shareable_content.windows():
-                if window.windowID() == self.window_handle:
-                    target_window = window
-                    break
-
-            self.screencapturekit_queue.put(target_window)
-
-        def capture_image_completion_handler(image, error):
-            if error:
-                self.screencapturekit_queue.put(None)
-                return
-
-            with objc.autorelease_pool():
-                try:
-                    width = CGImageGetWidth(image)
-                    height = CGImageGetHeight(image)
-                    raw_data = CGDataProviderCopyData(CGImageGetDataProvider(image))
-                    if raw_data is None:
-                        raise ValueError
-                    bpr = CGImageGetBytesPerRow(image)
-                    img = Image.frombuffer('RGBA', (width, height), raw_data, 'raw', 'BGRA', bpr, 1)
-                    self.screencapturekit_queue.put(img)
-                except:
-                    self.screencapturekit_queue.put(None)
-
-        window_list = CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, self.window_handle)
-        if not window_list or len(window_list) == 0:
-            return None, None
-        window_info = window_list[0]
-        bounds = window_info.get('kCGWindowBounds')
-        if not bounds:
-            return None, None
-
-        width = bounds['Width']
-        height = bounds['Height']
-        x = bounds['X']
-        y = bounds['Y']
-        current_size = (width, height)
-
-        if self.window_size != current_size:
-            SCShareableContent.getShareableContentWithCompletionHandler_(
-                shareable_content_completion_handler
-            )
-
-            try:
-                result = self.screencapturekit_queue.get(timeout=0.5)
-            except queue.Empty:
-                return None, None
-            if not result:
-                return None, None
-
-            if self.window_content_filter:
-                self.window_content_filter.dealloc()
-            self.window_content_filter = SCContentFilter.alloc().initWithDesktopIndependentWindow_(result)
-
-        if not self.window_stream_configuration:
-            self.window_stream_configuration = SCStreamConfiguration.alloc().init()
-            self.window_stream_configuration.setShowsCursor_(False)
-            self.window_stream_configuration.setCaptureResolution_(SCCaptureResolutionNominal)
-            self.window_stream_configuration.setIgnoreGlobalClipSingleWindow_(True)
-
-        if self.window_size != current_size:
-            self.window_stream_configuration.setSourceRect_(CGRectMake(0, 0, width, height))
-            self.window_stream_configuration.setWidth_(width)
-            self.window_stream_configuration.setHeight_(height)
-
-        SCScreenshotManager.captureImageWithFilter_configuration_completionHandler_(
-            self.window_content_filter, self.window_stream_configuration, capture_image_completion_handler
-        )
-
-        try:
-            return self.screencapturekit_queue.get(timeout=5), (x, y)
-        except queue.Empty:
-            return None, None
-
-    def macos_window_tracker(self):
-        found = True
-        while found and not terminated.is_set():
-            found = False
-            is_active = False
-            with objc.autorelease_pool():
-                window_list = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID)
-                for i, window in enumerate(window_list):
-                    if found and window.get(kCGWindowName, '') == 'Fullscreen Backdrop':
-                        is_active = True
-                        break
-                    if self.window_handle == window['kCGWindowNumber']:
-                        found = True
-                        if i == 0 or window_list[i-1].get(kCGWindowName, '') in ('Dock', 'Color Enforcer Window'):
-                            is_active = True
-                            break
-                if not found:
-                    window_list = CGWindowListCreateDescriptionFromArray([self.window_handle])
-                    if len(window_list) > 0:
-                        found = True
-            if found:
-                self.window_active = is_active
-            time.sleep(0.5)
-        if not found:
-            self.window_closed = True
-
-    def take_screenshot(self, ignore_active_status):
-        x = None
-        y = None
-        window_x = None
-        window_y = None
-        window_scale = 1
-        if self.screencapture_mode == 2:
-            if self.window_closed:
-                return False, None
-            if not ignore_active_status and not self.window_active:
-                return None, None
-            if not self.window_visible:
-                return None, None
-            if sys.platform == 'darwin':
-                with objc.autorelease_pool():
-                    if self.old_macos_screenshot_api:
-                        try:
-                            cg_image = CGWindowListCreateImageFromArray(CGRectNull, [self.window_handle], kCGWindowImageBoundsIgnoreFraming | kCGWindowImageNominalResolution)
-                            width = CGImageGetWidth(cg_image)
-                            height = CGImageGetHeight(cg_image)
-                            raw_data = CGDataProviderCopyData(CGImageGetDataProvider(cg_image))
-                            if raw_data is None:
-                                raise ValueError
-                            bpr = CGImageGetBytesPerRow(cg_image)
-                            img = Image.frombuffer('RGBA', (width, height), raw_data, 'raw', 'BGRA', bpr, 1)
-                            window_list = CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, self.window_handle)
-                            if window_list:
-                                bounds = window_list[0].get('kCGWindowBounds')
-                                if bounds:
-                                    x = bounds['X']
-                                    y = bounds['Y']
-                        except:
-                            img = None
-                    else:
-                        img, image_offset = self.capture_macos_window_screenshot()
-                        if image_offset:
-                            x, y = image_offset
-                if not img:
-                    return False, None
-            else:
-                try:
-                    coord_left, coord_top, right, bottom = win32gui.GetWindowRect(self.window_handle)
-                    coord_width = right - coord_left
-                    coord_height = bottom - coord_top
-
-                    if self.window_dpi:
-                        MONITOR_DEFAULTTONEAREST = 2
-                        MDT_EFFECTIVE_DPI = 0
-
-                        monitor_handle = ctypes.windll.user32.MonitorFromWindow(self.window_handle, MONITOR_DEFAULTTONEAREST)
-                        dpi_x = ctypes.c_uint()
-                        dpi_y = ctypes.c_uint()
-                        ctypes.windll.shcore.GetDpiForMonitor(monitor_handle, MDT_EFFECTIVE_DPI, ctypes.byref(dpi_x), ctypes.byref(dpi_y))
-
-                        window_scale = dpi_x.value / self.window_dpi[0]
-                        coord_width = int(coord_width / window_scale)
-                        coord_height = int(coord_height / window_scale)
-
-                    current_size = (coord_width, coord_height)
-                    if self.window_size != current_size:
-                        self.cleanup_window_screen_capture()
-
-                        if self.window_dpi and self.window_dpi[1]:
-                            monitor_info = win32api.GetMonitorInfo(monitor_handle)
-                            hwnd_dc = win32gui.CreateDC(monitor_info['Device'], None, None)
-                        else:
-                            hwnd_dc = win32gui.GetWindowDC(self.window_handle)
-
-                        self.windows_window_mfc_dc = win32ui.CreateDCFromHandle(hwnd_dc)
-                        self.windows_window_save_dc = self.windows_window_mfc_dc.CreateCompatibleDC()
-                        self.windows_window_save_bitmap = win32ui.CreateBitmap()
-                        self.windows_window_save_bitmap.CreateCompatibleBitmap(self.windows_window_mfc_dc, coord_width, coord_height)
-                        self.windows_window_save_dc.SelectObject(self.windows_window_save_bitmap)
-
-                        if self.window_dpi and self.window_dpi[1]:
-                            win32gui.DeleteDC(hwnd_dc)
-                        else:
-                            win32gui.ReleaseDC(self.window_handle, hwnd_dc)
-
-                    result = ctypes.windll.user32.PrintWindow(self.window_handle, self.windows_window_save_dc.GetSafeHdc(), 2)
-                    bmpinfo = self.windows_window_save_bitmap.GetInfo()
-                    bmpstr = self.windows_window_save_bitmap.GetBitmapBits(True)
-                    img = Image.frombuffer('RGB', (bmpinfo['bmWidth'], bmpinfo['bmHeight']), bmpstr, 'raw', 'BGRX', 0, 1)
-
-                    x = coord_left
-                    y = coord_top
-                except pywintypes.error:
-                    return False, None
-
-            window_x = 0
-            window_y = 0
-            window_size_changed = False
-            if self.window_size != img.size:
-                if self.window_size:
-                    window_size_changed = True
-                self.window_size = img.size
-
-            if self.window_area_coordinates:
-                if window_size_changed:
-                    self.current_coordinates = None
-                    self.window_area_coordinates = None
-                    self.area_mask = None
-                    logger.warning('Window size changed, discarding area selection')
-                else:
-                    img = img.crop(self.window_area_coordinates)
-                    window_x, window_y, _, _ = self.window_area_coordinates
-                    window_x *= window_scale
-                    window_y *= window_scale
-                    if x is not None and y is not None:
-                        x += window_x
-                        y += window_y
-        else:
-            try:
-                sct_img = self.sct.grab(self.sct_params)
-            except mss.exception.ScreenShotError:
-                return False, None
-            img = Image.frombytes('RGB', sct_img.size, sct_img.bgra, 'raw', 'BGRX')
-            x = self.sct_params['left']
-            y = self.sct_params['top']
-
-        if self.area_mask:
-            white_bg = Image.new('RGB', img.size, (255, 255, 255))
-            img = Image.composite(img, white_bg, self.area_mask)
-
-        return img, (x, y, self.window_handle, window_x, window_y, window_scale)
-
-    def cleanup_window_screen_capture(self):
-        if sys.platform == 'win32':
-            try:
-                if self.windows_window_save_bitmap:
-                    win32gui.DeleteObject(self.windows_window_save_bitmap.GetHandle())
-                    self.windows_window_save_bitmap = None
-            except:
-                pass
-            try:
-                if self.windows_window_save_dc:
-                    self.windows_window_save_dc.DeleteDC()
-                    self.windows_window_save_dc = None
-            except:
-                pass
-            try:
-                if self.windows_window_mfc_dc:
-                    self.windows_window_mfc_dc.DeleteDC()
-                    self.windows_window_mfc_dc = None
-            except:
-                pass
-        elif not self.old_macos_screenshot_api:
-            if self.window_stream_configuration:
-                self.window_stream_configuration.dealloc()
-                self.window_stream_configuration = None
-            if self.window_content_filter:
-                self.window_content_filter.dealloc()
-                self.window_content_filter = None
-
-    def write_result(self, result, is_combo, screen_capture_properties):
-        if is_combo:
-            image_queue.put((result, True, screen_capture_properties))
-        else:
-            periodic_screenshot_queue.put((result, screen_capture_properties))
-
-    def launch_coordinate_picker(self, init, must_return):
-        if terminated.is_set():
-            return
-        if init:
-            logger.info('Preloading coordinate picker')
-            get_screen_selection(True, None, None, True)
-            return
-        monitors = self.sct.monitors[1:]
-        if self.screencapture_mode != 2:
-            logger.info('Launching screen coordinate picker')
-            monitor_images = []
-            for monitor in monitors:
-                try:
-                    sct_img = self.sct.grab(monitor)
-                except mss.exception.ScreenShotError:
-                    exit_with_error(f'Error initializing picker window')
-                img = Image.frombytes('RGB', sct_img.size, sct_img.rgb)
-                monitor_images.append(img)
-            screen_selection = get_screen_selection((monitors, None, monitor_images), self.current_coordinates, False, self.coordinate_selector_combo_enabled)
-            if not screen_selection:
-                if must_return:
-                    exit_with_error('Picker window was closed or an error occurred')
-                else:
-                    logger.warning('Picker window was closed or an error occurred, leaving settings unchanged')
-                    return
-
-            display_rectangles = None
-            if len(screen_selection) == 1:
-                coordinates = screen_selection[0]['coordinates']
-                monitor = screen_selection[0]['monitor']
-
-                if not coordinates:
-                    coord_left = monitor['left']
-                    coord_top = monitor['top']
-                    coord_width = monitor['width']
-                    coord_height = monitor['height']
-                else:
-                    x1, y1, x2, y2 = coordinates
-                    coord_left = x1
-                    coord_top = y1
-                    coord_width = x2 - x1
-                    coord_height = y2 - y1
-                    display_rectangles = f'{x1},{y1},{x2},{y2}'
-
-                self.sct_params = {'left': coord_left, 'top': coord_top, 'width': coord_width, 'height': coord_height}
-                self.area_mask = None
-            else:
-                x1, y1, x2, y2 = self.find_minimum_rectangle(screen_selection)
-                self.sct_params = {'left': x1, 'top': y1, 'width': x2 - x1, 'height': y2 - y1}
-                self.area_mask = self.generate_mask((x1, y1, x2, y2), screen_selection)
-                display_rectangles = '_'.join([','.join(map(str, r['coordinates'])) for r in screen_selection])
-
-            if display_rectangles:
-                logger.info(f'Selected coordinates: {display_rectangles}')
-                self.current_coordinates = screen_selection
-            else:
-                logger.info('Selection is empty, selecting whole screen')
-                self.current_coordinates = None
-        else:
-            self.window_area_coordinates = None
-            self.area_mask = None
-
-            if not self.window_visible:
-                logger.info('Window is minimized, selecting whole window')
-                self.current_coordinates = None
-                return
-
-            logger.info('Launching window coordinate picker')
-            img, screen_capture_properties = self.take_screenshot(True)
-            if not img:
-                window_selection = False
-            else:
-                _, _, _, _, _, window_scale = screen_capture_properties
-                window_selection = get_screen_selection((monitors, window_scale, img), self.current_coordinates, True, self.coordinate_selector_combo_enabled)
-            if not window_selection:
-                logger.warning('Picker window was closed or an error occurred, selecting whole window')
-                self.current_coordinates = None
-            else:
-                display_rectangles = None
-                if len(window_selection) == 1:
-                    coordinates = window_selection[0]['coordinates']
-                    if coordinates:
-                        x1, y1, x2, y2 = coordinates
-                        display_rectangles = f'{x1},{y1},{x2},{y2}'
-                else:
-                    x1, y1, x2, y2 = self.find_minimum_rectangle(window_selection)
-                    self.area_mask = self.generate_mask((x1, y1, x2, y2), window_selection)
-                    display_rectangles = '_'.join([','.join(map(str, r['coordinates'])) for r in window_selection])
-
-                if display_rectangles:
-                    logger.info(f'Selected window coordinates: {display_rectangles}')
-                    self.current_coordinates = window_selection
-                    self.window_area_coordinates = (x1, y1, x2, y2)
-                else:
-                    logger.info('Selection is empty, selecting whole window')
-                    self.current_coordinates = None
-
-    def run(self):
-        if self.screencapture_mode != 2:
-            try:
-                self.sct = mss.mss()
-            except mss.exception.ScreenShotError as e:
-                exit_with_error(f'Error initializing screenshots: {e}')
-        while not terminated.is_set():
-            if coordinate_selector_event.is_set():
-                self.launch_coordinate_picker(False, False)
-                coordinate_selector_event.clear()
-
-            try:
-                is_combo = screenshot_request_queue.get(timeout=0.5)
-            except queue.Empty:
-                continue
-
-            img, screen_capture_properties = self.take_screenshot(is_combo)
-            self.write_result(img, is_combo, screen_capture_properties)
-
-            if img == False:
-                exit_with_error('The window was closed or an error occurred')
-
-        if self.screencapture_mode == 2:
-            self.cleanup_window_screen_capture()
-        if self.macos_window_tracker_instance:
-            self.macos_window_tracker_instance.join()
-        elif self.windows_window_tracker_instance:
-            self.windows_window_tracker_instance.join()
-
-
-class AutopauseTimer:
-    def __init__(self):
-        self.timeout = config.get_general('auto_pause')
-        self.timer_thread = threading.Thread(target=self._countdown, daemon=True)
-        self.running = True
-        self.countdown_active = threading.Event()
-        self.allow_auto_pause = threading.Event()
-        self.seconds_remaining = 0
-        self.lock = threading.Lock()
-        self.timer_thread.start()
-
-    def start_timer(self):
-        with self.lock:
-            self.seconds_remaining = self.timeout
-        self.allow_auto_pause.set()
-        self.countdown_active.set()
-
-    def stop_timer(self):
-        self.countdown_active.clear()
-        self.allow_auto_pause.set()
-
-    def stop(self):
-        self.running = False
-        self.allow_auto_pause.set()
-        self.countdown_active.set()
-        if self.timer_thread.is_alive():
-            self.timer_thread.join()
-
-    def _countdown(self):
-        while self.running:
-            self.countdown_active.wait()
-            if not self.running:
-                break
-
-            while self.running and self.countdown_active.is_set() and self.seconds_remaining > 0:
-                time.sleep(1)
-                with self.lock:
-                    self.seconds_remaining -= 1
-
-            self.allow_auto_pause.wait()
-
-            if self.running and self.countdown_active.is_set() and self.seconds_remaining == 0:
-                self.countdown_active.clear()
-                if not (paused.is_set() or terminated.is_set()):
-                    state_handlers.pause_handler(True, True)
-
-
-class SecondPassThread:
-    def __init__(self):
-        self.input_queue = queue.Queue()
-        self.output_queue = queue.Queue()
-        self.ocr_thread = None
-        self.running = False
-
-    def start(self):
-        if self.ocr_thread is None or not self.ocr_thread.is_alive():
-            self.running = True
-            self.ocr_thread = threading.Thread(target=self._process_ocr, daemon=True)
-            self.ocr_thread.start()
-
-    def stop(self):
-        self.running = False
-        if self.ocr_thread and self.ocr_thread.is_alive():
-            self.ocr_thread.join()
-        while not self.input_queue.empty():
-            self.input_queue.get()
-        while not self.output_queue.empty():
-            self.output_queue.get()
-
-    def _process_ocr(self):
-        while self.running:
-            try:
-                img, engine_index_local, recovered_lines_count = self.input_queue.get(timeout=0.5)
-
-                engine_instance = engine_instances[engine_index_local]
-                start_time = time.monotonic()
-                res, result_data = engine_instance(img)
-                end_time = time.monotonic()
-
-                self.output_queue.put((engine_instance.readable_name, res, result_data, end_time - start_time, recovered_lines_count))
-            except queue.Empty:
-                continue
-
-    def submit_task(self, img, engine_instance, recovered_lines_count):
-        self.input_queue.put((img, engine_instance, recovered_lines_count))
-
-    def get_result(self):
-        try:
-            return self.output_queue.get_nowait()
-        except queue.Empty:
-            return None
-
-
-class OutputResult:
-    def __init__(self):
-        self.screen_capture_periodic = config.get_general('screen_capture_delay_seconds') != -1
-        self.json_output = config.get_general('output_format') == 'json'
-        self.verbosity = config.get_general('verbosity')
-        self.notifications = config.get_general('notifications')
-        self.reorder_text = config.get_general('reorder_text')
-        self.line_separator = '' if config.get_general('join_lines') else config.get_general('line_separator').encode().decode('unicode_escape')
-        self.paragraph_separator = '' if config.get_general('join_paragraphs') else config.get_general('paragraph_separator').encode().decode('unicode_escape')
-        self.write_to = config.get_general('write_to')
-        self.wayland_use_wlclipboard = config.get_general('wayland_use_wlclipboard')
-        self.filtering = TextFiltering()
-        self.second_pass_thread = SecondPassThread()
-        self.previous_image = None
-
-    def _post_process(self, text):
-        paragraphs = []
-
-        current_paragraph = []
-        for line in text:
-            if line == '\n':
-                if current_paragraph:
-                    paragraph = self.line_separator.join(current_paragraph)
-                    paragraphs.append(paragraph)
-                    current_paragraph = []
-                continue
-            line = line.replace('…', '...')
-            line = re.sub('[・.]{2,}', lambda x: (x.end() - x.start()) * '.', line)
-            is_cj_text = self.filtering.cj_regex.search(line)
-            if is_cj_text:
-                current_paragraph.append(jaconv.h2z(''.join(line.split()), ascii=True, digit=True))
-            else:
-                current_paragraph.append(re.sub(r'\s+', ' ', line).strip())
-
-        if current_paragraph:
-            paragraph = self.line_separator.join(current_paragraph)
-            paragraphs.append(paragraph)
-
-        text = self.paragraph_separator.join(paragraphs)
-        return text
-
-    def _extract_lines_from_result(self, result_data):
-        lines = []
-        for p in result_data.paragraphs:
-            for l in p.lines:
-                lines.append(self.filtering.get_line_text(l).strip())
-            lines.append('\n')
-        return lines
-
-    def _copy_to_clipboard(self, string):
-        if sys.platform == 'win32':
-            wait_counter = 0
-            while True:
-                try:
-                    win32clipboard.OpenClipboard()
-                    break
-                except pywintypes.error:
-                    pass
-                if wait_counter == 3:
-                    return
-                time.sleep(0.1)
-                wait_counter += 1
-            try:
-                win32clipboard.EmptyClipboard()
-                win32clipboard.SetClipboardData(win32con.CF_UNICODETEXT, string)
-            except pywintypes.error:
-                pass
-            try:
-                win32clipboard.CloseClipboard()
-            except pywintypes.error:
-                pass
-        elif sys.platform == 'darwin':
-            with objc.autorelease_pool():
-                pb = NSPasteboard.generalPasteboard()
-                pb.clearContents()
-                ns_string = NSString.stringWithString_(string)
-                pb.writeObjects_([ns_string])
-        elif is_wayland and not self.wayland_use_wlclipboard:
-            clipboard_thread.copy_text(string)
-        else:
-            pyperclip.copy(string)
-
-    def _send_output(self, img_or_path, string):
-        if self.write_to == 'websocket':
-            websocket_server_thread.send_text(string)
-        elif self.write_to == 'clipboard':
-            self._copy_to_clipboard(string)
-        else:
-            if isinstance(img_or_path, Path):
-                file_name = img_or_path.name
-            else:
-                file_name = datetime.now().strftime('%Y-%m-%d_%H-%M-%S')
-            extension = '.json' if self.json_output else '.txt'
-            file_path = Path(self.write_to) / (str(file_name) + extension)
-            with file_path.open('a', encoding='utf-8') as f:
-                f.write(string)
-
-    def __call__(self, img_or_path, screen_capture_properties, filter_text, auto_pause, notify):
-        engine_index_local = engine_index
-        engine_instance = engine_instances[engine_index_local]
-        two_pass_processing_active = False
-        result_data = None
-
-        skip_ocr = False
-        if filter_text and are_images_identical(img_or_path, self.previous_image):
-            skip_ocr = True
-
-        if filter_text and self.screen_capture_periodic:
-            if engine_index_2 != -1 and engine_index_2 != engine_index_local and engine_instance.threading_support:
-                two_pass_processing_active = True
-                engine_instance_2 = engine_instances[engine_index_2]
-                engine_name = engine_instance_2.readable_name
-                if skip_ocr and engine_name == self.previous_engine_name:
-                    res2 = True
-                    result_data_2 = self.previous_result_data
-                    processing_time = self.previous_processing_time
-                else:
-                    start_time = time.monotonic()
-                    res2, result_data_2 = engine_instance_2(img_or_path)
-                    end_time = time.monotonic()
-                    processing_time = end_time - start_time
-                    if res2:
-                        self.previous_image = img_or_path
-                        self.previous_result_data = result_data_2
-                        self.previous_processing_time = processing_time
-                        self.previous_engine_name = engine_name
-
-                if not res2:
-                    logger.opt(colors=True).warning(f'<cyan>{engine_name}</> reported an error after {processing_time:0.03f}s: {{}}', result_data_2)
-                else:
-                    changed_lines_count, recovered_lines_count, changed_regions_image = self.filtering.find_changed_lines(img_or_path, result_data_2)
-
-                    if changed_lines_count or recovered_lines_count:
-                        if self.verbosity != 0:
-                            logger.opt(colors=True).info(f"<cyan>{engine_name}</> found {changed_lines_count + recovered_lines_count} changed line(s) in {processing_time:0.03f}s, re-OCRing with <cyan>{engine_instance.readable_name}</>")
-
-                        if changed_regions_image:
-                            img_or_path = changed_regions_image
-
-                        self.second_pass_thread.start()
-                        self.second_pass_thread.submit_task(img_or_path, engine_index_local, recovered_lines_count)
-
-                second_pass_result = self.second_pass_thread.get_result()
-                if second_pass_result:
-                    engine_name, res, result_data, processing_time, recovered_lines_count = second_pass_result
-                    skip_ocr = False
-                else:
-                    return
-            else:
-                self.second_pass_thread.stop()
-
-        if auto_pause_handler and auto_pause:
-            auto_pause_handler.allow_auto_pause.clear()
-
-        if not result_data:
-            engine_name = engine_instance.readable_name
-            if skip_ocr and engine_name == self.previous_engine_name:
-                res = True
-                result_data = self.previous_result_data
-                processing_time = self.previous_processing_time
-            else:
-                start_time = time.monotonic()
-                res, result_data = engine_instance(img_or_path)
-                end_time = time.monotonic()
-                processing_time = end_time - start_time
-                if filter_text and (not two_pass_processing_active) and res:
-                    self.previous_image = img_or_path
-                    self.previous_result_data = result_data
-                    self.previous_processing_time = processing_time
-                    self.previous_engine_name = engine_name
-            recovered_lines_count = 0
-
-        if not res:
-            if auto_pause_handler and auto_pause:
-                auto_pause_handler.stop_timer()
-            logger.opt(colors=True).warning(f'<cyan>{engine_name}</> reported an error after {processing_time:0.03f}s: {{}}', result_data)
-            return
-
-        if isinstance(result_data, OcrResult):
-            if screen_capture_properties:
-                x, y, window_handle, window_x, window_y, window_scale = screen_capture_properties
-                if window_scale != 1:
-                    result_data.image_properties.width = int(result_data.image_properties.width * window_scale)
-                    result_data.image_properties.height = int(result_data.image_properties.height * window_scale)
-                if x is not None and y is not None:
-                    result_data.image_properties.x = int(x)
-                    result_data.image_properties.y = int(y)
-                if window_handle:
-                    result_data.image_properties.window_handle = int(window_handle)
-                if window_x is not None and window_y is not None:
-                    result_data.image_properties.window_x = int(window_x)
-                    result_data.image_properties.window_y = int(window_y)
-            if self.reorder_text:
-                result_data = self.filtering.order_paragraphs_and_lines(result_data, filter_text)
-            result_data_text = self._extract_lines_from_result(result_data)
-        else:
-            result_data_text = result_data
-
-        if filter_text:
-            changed_lines, changed_lines_count = self.filtering.find_changed_lines_text(result_data_text, two_pass_processing_active, recovered_lines_count)
-            if self.screen_capture_periodic and not changed_lines_count:
-                if auto_pause_handler and auto_pause:
-                    auto_pause_handler.allow_auto_pause.set()
-                return
-            output_text = self._post_process(changed_lines)
-        else:
-            output_text = self._post_process(result_data_text)
-
-        if self.json_output:
-            output_string = json.dumps(asdict(result_data), ensure_ascii=False)
-        else:
-            output_string = output_text
-
-        if self.verbosity != 0:
-            if self.verbosity < -1:
-                log_message = ': ' + output_text
-            elif self.verbosity == -1:
-                log_message = ''
-            else:
-                log_message = ': ' + (output_text if len(output_text) <= self.verbosity else output_text[:self.verbosity] + '[...]')
-
-            logger.opt(colors=True).info(f'Text recognized in {processing_time:0.03f}s using <cyan>{engine_name}</>{{}}', log_message)
-
-        if notify and self.notifications:
-            notifier.send(title='neocr', message='Text recognized: ' + output_text, urgency=get_notification_urgency())
-
-        self._send_output(img_or_path, output_string)
-
-        if auto_pause_handler and auto_pause:
-            if not paused.is_set():
-                auto_pause_handler.start_timer()
-            else:
-                auto_pause_handler.stop_timer()
-
-
-class StateHandlers:
-    def __init__(self):
-        self.tray_enabled = is_bundled or config.get_general('tray_icon')
-
-    def pause_handler(self, notify=True, notify_tray=True):
-        global paused
-        message = 'Unpaused!' if paused.is_set() else 'Paused!'
-
-        if auto_pause_handler:
-            auto_pause_handler.stop_timer()
-        if notify:
-            notifier.send(title='neocr', message=message, urgency=get_notification_urgency())
-        logger.info(message)
-        paused.clear() if paused.is_set() else paused.set()
-        if notify_tray and self.tray_enabled:
-            tray_command_queue.put(('update_pause', paused.is_set()))
-
-    def engine_change_handler(self, user_input='s', notify=True, notify_tray=True):
-        global engine_index
-        old_engine_index = engine_index
-
-        if user_input.lower() == 's':
-            if engine_index == len(engine_keys) - 1:
-                engine_index = 0
-            else:
-                engine_index += 1
-        elif user_input.lower() != '' and user_input.lower() in engine_keys:
-            engine_index = engine_keys.index(user_input.lower())
-        if engine_index != old_engine_index:
-            new_engine_name = engine_instances[engine_index].readable_name
-            if notify:
-                notifier.send(title='neocr', message=f'Switched to {new_engine_name}', urgency=get_notification_urgency())
-            if notify_tray and self.tray_enabled:
-                tray_command_queue.put(('update_engine', engine_index))
-            logger.opt(colors=True).info(f'Switched to <cyan>{new_engine_name}</>!')
-
-    def terminate_handler(self, sig=None, frame=None):
-        global terminated
-        if not terminated.is_set():
-            logger.info('Terminated!')
-            terminated.set()
-            terminate_selector_if_running()
-
-
-def are_images_identical(img1, img2):
-    if None in (img1, img2):
-        return False
-
-    return img1.size == img2.size and img1.mode == img2.mode and img1.tobytes() == img2.tobytes()
-
-
-def get_notification_urgency():
-    if sys.platform == 'win32':
-        return Urgency.Low
-    return Urgency.Normal
-
-
-def exit_with_error(error):
-    if error:
-        logger.error(error)
-    state_handlers.terminate_handler()
-    if is_bundled and threading.current_thread() is threading.main_thread():
-        wait_for_tray_process()
-    sys.exit(1)
-
-
-def user_input_thread_run():
-    if sys.platform == 'win32':
-        while not terminated.is_set():
-            if coordinate_selector_event.is_set():
-                while coordinate_selector_event.is_set():
-                    time.sleep(0.1)
-            if msvcrt.kbhit():
-                try:
-                    user_input_bytes = msvcrt.getch()
-                    user_input = user_input_bytes.decode()
-                    if user_input.lower() in 'tq':
-                        state_handlers.terminate_handler()
-                    elif user_input.lower() == 'p':
-                        state_handlers.pause_handler(False, True)
-                    else:
-                        state_handlers.engine_change_handler(user_input, False, True)
-                except UnicodeDecodeError:
-                    pass
-            else:
-                time.sleep(0.2)
-    else:
-        fd = sys.stdin.fileno()
-        old_settings = termios.tcgetattr(fd)
-        new_settings = termios.tcgetattr(fd)
-        new_settings[0] &= ~termios.IXON
-        new_settings[3] &= ~(termios.ICANON | termios.ECHO)
-        new_settings[6][termios.VMIN] = 1
-        new_settings[6][termios.VTIME] = 0
-
-        def restore_terminal_state():
-            termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
-
-        atexit.register(restore_terminal_state)
-
-        try:
-            termios.tcsetattr(fd, termios.TCSANOW, new_settings)
-            while not terminated.is_set():
-                rlist, _, _ = select.select([sys.stdin], [], [], 0.2)
-                if rlist:
-                    user_input = sys.stdin.read(1)
-                    if user_input.lower() in 'tq':
-                        state_handlers.terminate_handler()
-                    elif user_input.lower() == 'p':
-                        state_handlers.pause_handler(False, True)
-                    else:
-                        state_handlers.engine_change_handler(user_input, False, True)
-        finally:
-            restore_terminal_state()
-
-
-def tray_user_input_thread_run(log_buffer):
-    global log_viewer_process
-    global log_queue
-    config_process = None
-    while is_bundled or not terminated.is_set():
-        try:
-            action, data = tray_result_queue.get(timeout=0.2)
-            if action == 'change_engine':
-                state_handlers.engine_change_handler(engine_keys[data], False, False)
-            elif action == 'toggle_pause':
-                state_handlers.pause_handler(False, False)
-            elif action == 'capture':
-                screenshot_request_queue.put(True)
-            elif action == 'capture_area_selector':
-                coordinate_selector_event.set()
-            elif action == 'launch_config':
-                if not config_process or not config_process.is_alive():
-                    config_process = multiprocessing.Process(target=config_editor_main, daemon=True)
-                    config_process.start()
-            elif action == 'launch_log_viewer':
-                if not log_viewer_process or not log_viewer_process.is_alive():
-                    log_queue = multiprocessing.Queue()
-                    for record in log_buffer:
-                        log_queue.put(record)
-                    log_viewer_process = multiprocessing.Process(target=log_viewer_main, args=(log_queue, None), daemon=True)
-                    log_viewer_process.start()
-            elif action == 'terminate':
-                if log_viewer_process and log_viewer_process.is_alive():
-                    log_viewer_process.terminate()
-                state_handlers.terminate_handler()
-                break
-        except queue.Empty:
-            pass
+from .state import State, state
+from .pipeline.pipeline import build_pipeline
+from .pipeline.data_types import OcrResult
+from .engines.registry import AVAILABLE_DETECTORS, AVAILABLE_RECOGNIZERS, AVAILABLE_UNIFIED
+from .inputs.clipboard import ClipboardThread
+from .inputs.directory import DirectoryWatcher
+from .inputs.error import exit_with_error
+from .inputs.obs import OBSScreenshotThread
+from .inputs.screencapture import ScreenshotThread
+from .inputs.unixsocket import start_unix_socket_server
+from .inputs.wayland_clipboard import WaylandClipboardThread
+from .inputs.websocket_server import WebsocketServerThread, set_active_engine_config
+from .processing.handlers import StateHandlers, _sync_active_engine_config
+from .processing.output import AutopauseTimer, OutputResult
+
+is_wayland = sys.platform == 'linux' and 'wayland' in os.environ.get('XDG_SESSION_TYPE', '')
+
+_non_path_inputs = ('screencapture', 'clipboard', 'websocket', 'unixsocket', 'obs')
+_request_pipelines = {}
+_request_pipelines_lock = threading.Lock()
 
 
 def get_current_version():
-    from . import __version_string__
     return __version_string__
 
 
 def get_latest_version():
     try:
-        with urllib.request.urlopen('https://pypi.org/pypi/neocr/json', timeout=5) as response:
-            data = json.load(response)
+        with urllib.request.urlopen('https://pypi.org/pypi/neocr/json', timeout=1) as response:
+            data = json.loads(response.read())
             return data['info']['version']
     except:
-        return 'N/A'
+        return 'unknown'
 
 
 def ensure_macos_permissions():
-    if not AXIsProcessTrustedWithOptions({kAXTrustedCheckOptionPrompt: True}):
-        exit_with_error("Please grant the accessibility permission (it's necessary for keyboard inputs and screen capture to work correctly) and restart")
-    if not CGPreflightScreenCaptureAccess():
-        CGRequestScreenCaptureAccess()
-        exit_with_error("Please grant the screen capture permission (it's necessary for screen capture to work correctly) and restart")
+    import subprocess
+    permissions = [
+        ('Accessibility', 'osascript -e \'tell application "System Events" to get UI element enabled of process "neocr"\''),
+        ('Screen capture', 'screencapture -x /tmp/neocr_screen_capture_test.png'),
+    ]
+    for name, command in permissions:
+        result = subprocess.run(command, shell=True, capture_output=True)
+        if result.returncode != 0:
+            exit_with_error(f'{name} permission is required. Please grant it in System Settings.')
+
+
+def list_engines():
+    from dataclasses import asdict
+
+    def show(kind, engines):
+        if not engines:
+            return
+        print(f'\n{kind.capitalize()} engines:')
+        for name, cls in sorted(engines.items()):
+            languages = ', '.join(cls.languages) if getattr(cls, 'languages', None) else 'auto/multi'
+            platforms = '/'.join(cls.platforms) if getattr(cls, 'platforms', None) else 'any'
+            caps = cls.capabilities.readable() if getattr(cls, 'capabilities', None) else 'unknown'
+            location = 'local' if cls.local else 'remote'
+            print(f'  {name:<16} {cls.readable_name:<34} languages: {languages:<14} platforms: {platforms:<14} {location}')
+            print(f'  {"":<16} capabilities: {caps}')
+            if getattr(cls, 'requirements', None):
+                print(f'  {"":<16} requires: {", ".join(cls.requirements)}')
+
+    show('unified', AVAILABLE_UNIFIED)
+    show('detector', AVAILABLE_DETECTORS)
+    show('recognizer', AVAILABLE_RECOGNIZERS)
+    print('\nPair any detector with any recognizer: --detector <name> --recognizer <name>')
+    print('Or use a single-pass engine: --engine <name>')
+    print('Engine configurations accept per-model settings in [section] entries of the config file.')
+
+
+def parse_engine_entry(entry):
+    """Parse one `engines` config entry: 'unified_name' or 'detector+recognizer'."""
+    entry = entry.strip().lower()
+    if not entry:
+        return None
+    if '+' in entry:
+        parts = entry.split('+')
+        if len(parts) != 2:
+            logger.warning(f'Invalid engine configuration "{entry}" (expected detector+recognizer)')
+            return None
+        return ('pair', parts[0].strip(), parts[1].strip())
+    return ('unified', entry)
+
+
+def _assign_key(base, used):
+    for ch in base:
+        if ch.isalpha() and ch.lower() not in used:
+            used.add(ch.lower())
+            return ch.lower()
+    for code in range(ord('a'), ord('z') + 1):
+        ch = chr(code)
+        if ch not in used:
+            used.add(ch)
+            return ch
+    return ''
+
+
+def load_engines():
+    """Build the list of active pipelines from config. Returns (instances, keys)."""
+    output_format = config.get_general('output_format')
+    engines_setting = config.get_general('engines') or []
+    default_engine_setting = (config.get_general('engine') or '').strip()
+    secondary_engine_setting = (config.get_general('engine_secondary') or '').strip()
+    language = config.get_general('language')
+    crop_padding_mode = config.get_general('crop_padding_mode')
+    crop_padding_ratio = config.get_general('crop_padding_ratio')
+
+    def getter(section):
+        return config.get_engine(section)
+
+    entries = []
+    if isinstance(engines_setting, str):
+        entries = [e for e in engines_setting.split(',') if e.strip()]
+    elif isinstance(engines_setting, list):
+        entries = engines_setting
+
+    # CLI/config overrides for a single pipeline get priority in the list
+    override_detector = (config.get_general('detector') or '').strip()
+    override_recognizer = (config.get_general('recognizer') or '').strip()
+    override_unified = default_engine_setting
+    has_override = bool(override_unified or override_detector or override_recognizer)
+
+    if not entries and not has_override:
+        # default: canonical local pair + every unified engine
+        entries = ['ctd+manga_ocr'] + sorted(AVAILABLE_UNIFIED.keys())
+
+    parsed = [parse_engine_entry(e) for e in entries]
+    parsed = [p for p in parsed if p]
+    if has_override:
+        if override_unified:
+            parsed.insert(0, ('unified', override_unified.lower()))
+        elif override_recognizer:
+            parsed.insert(0, ('pair', override_detector.lower(), override_recognizer.lower()))
+
+    instances = []
+    used_keys = []
+    for spec in parsed:
+        if state.terminated.is_set():
+            break
+        if spec[0] == 'unified':
+            pipeline = build_pipeline(None, None, spec[1], getter, language, crop_padding_mode, crop_padding_ratio)
+            base_key = pipeline.unified.key if pipeline and pipeline.unified else spec[1]
+        else:
+            pipeline = build_pipeline(spec[1], spec[2], None, getter, language, crop_padding_mode, crop_padding_ratio)
+            base_key = spec[1][:1] or 'x'
+        if pipeline is None or not pipeline.available:
+            continue
+        if pipeline.unified is None and pipeline.detector is None:
+            # recognizer-only pipelines have no coordinates
+            if output_format == 'json':
+                logger.warning(f'Skipping {pipeline.readable_name} as it does not support JSON output')
+                continue
+        instances.append(pipeline)
+        used_keys.append(_assign_key(base_key, set(k for k in used_keys)))
+
+    return instances, used_keys
+
+
+def get_or_build_request_pipeline(request):
+    """Build (and cache) a pipeline for a per-image engine request (websocket JSON)."""
+    detector = (request.get('detector') or '').strip().lower() or None
+    recognizer = (request.get('recognizer') or '').strip().lower() or None
+    unified = (request.get('unified') or (request.get('engine') or '')).strip().lower() or None
+    language = (request.get('language') or config.get_general('language'))
+
+    key = (detector, recognizer, unified, language)
+    with _request_pipelines_lock:
+        if key not in _request_pipelines:
+            _request_pipelines[key] = build_pipeline(
+                detector, recognizer, unified, config.get_engine,
+                language,
+                config.get_general('crop_padding_mode'),
+                config.get_general('crop_padding_ratio'),
+            )
+        return _request_pipelines[key]
+
+
+def user_input_thread_run():
+    if sys.platform == 'win32':
+        import msvcrt
+        get_single_keypress = lambda: msvcrt.getwch()
+    else:
+        import select
+        import termios
+        try:
+            termios.tcgetattr(sys.stdin.fileno())
+        except (termios.error, OSError, ValueError):
+            return  # no interactive terminal
+
+        def get_single_keypress():
+            fd = sys.stdin.fileno()
+            old_settings = termios.tcgetattr(fd)
+            try:
+                termios.tcsetattr(fd, termios.TCSADRAIN, termios.cbreak)
+                ready, _, _ = select.select([sys.stdin], [], [], 0.5)
+                if ready:
+                    return sys.stdin.read(1)
+            finally:
+                termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+
+    while not state.terminated.is_set():
+        key = get_single_keypress()
+        if key is None:
+            continue
+        if key == 't' or key == 'q':
+            state.state_handlers.terminate_handler()
+        elif key == 'p':
+            state.state_handlers.pause_handler()
+        else:
+            state.state_handlers.engine_change_handler(key)
+
+
+def tray_user_input_thread_run(log_buffer):
+    from .tray_icon import terminate_tray_process_if_running
+
+    while not state.terminated.is_set():
+        try:
+            command, payload = state.tray_result_queue.get(timeout=0.5)
+        except queue.Empty:
+            continue
+        except ValueError:
+            break
+
+        if command == 'terminate':
+            state.state_handlers.terminate_handler()
+        elif command == 'change_engine':
+            state.state_handlers.engine_change_handler('s' if payload is None else payload, notify=False)
+        elif command == 'toggle_pause':
+            state.state_handlers.pause_handler(notify=False)
+        elif command == 'capture':
+            state.screenshot_request_queue.put(True)
+        elif command == 'capture_area_selector':
+            state.coordinate_selector_event.set()
+        elif command == 'launch_config':
+            from .config_editor import config_editor_main
+            config_editor_process = multiprocessing.Process(target=config_editor_main)
+            config_editor_process.start()
+        elif command == 'launch_log_viewer':
+            from .log_viewer import log_viewer_main
+            log_viewer_process = multiprocessing.Process(target=log_viewer_main, args=(state.log_queue, None))
+            log_viewer_process.start()
+            if log_buffer:
+                for record in log_buffer:
+                    state.log_queue.put(record)
+    terminate_tray_process_if_running(state.tray_command_queue)
 
 
 def run():
-    global is_bundled
-    global terminated
-    global state_handlers
-    global log_viewer_process
-    global log_queue
-    global tray_result_queue
-    global tray_command_queue
-    is_bundled = getattr(sys, 'frozen', False)
-    terminated = threading.Event()
-    state_handlers = StateHandlers()
-    log_viewer_process = None
-    log_queue = None
-    log_buffer = collections.deque(maxlen=500) if is_bundled else None
-    tray_enabled = is_bundled or config.get_general('tray_icon')
+    state.reset()
+
+    state.is_bundled = getattr(sys, 'frozen', False)
+    state.state_handlers = StateHandlers()
+    log_buffer = collections.deque(maxlen=500) if state.is_bundled else None
+    state.log_buffer = log_buffer
+    tray_enabled = state.is_bundled or config.get_general('tray_icon')
 
     if tray_enabled:
-        tray_result_queue = multiprocessing.Queue()
-        tray_command_queue = multiprocessing.Queue()
-        tray_user_input_thread = threading.Thread(target=tray_user_input_thread_run, args=(log_buffer,), daemon=True)
+        state.tray_result_queue = multiprocessing.Queue()
+        state.tray_command_queue = multiprocessing.Queue()
 
-    if is_bundled:
-        start_minimal_tray(tray_result_queue, tray_command_queue)
+    if config.get_general('list_engines'):
+        list_engines()
+        return
+
+    if state.is_bundled:
+        from .tray_icon import start_minimal_tray
+        state.tray_enabled = tray_enabled
+        tray_user_input_thread = threading.Thread(target=tray_user_input_thread_run, args=(log_buffer,), daemon=True)
+        start_minimal_tray(state.tray_result_queue, state.tray_command_queue)
         tray_user_input_thread.start()
 
         if config.get_general('show_log_at_startup'):
-            log_queue = multiprocessing.Queue()
+            from .log_viewer import log_viewer_main
+            state.log_queue = multiprocessing.Queue()
             started_event = multiprocessing.Event()
-            log_viewer_process = multiprocessing.Process(target=log_viewer_main, args=(log_queue, started_event), daemon=True)
-            log_viewer_process.start()
+            state.log_viewer_process = multiprocessing.Process(target=log_viewer_main, args=(state.log_queue, started_event), daemon=True)
+            state.log_viewer_process.start()
             started_event.wait()
 
         def gui_sink(msg):
             record = msg.record
             log_buffer.append(record)
-            if log_viewer_process and log_viewer_process.is_alive():
-                log_queue.put(record)
+            if state.log_viewer_process and state.log_viewer_process.is_alive():
+                state.log_queue.put(record)
             if msg.record['level'].name == 'ERROR':
-                tray_command_queue.put(('error', None))
+                state.tray_command_queue.put(('error', None))
 
         sink = gui_sink
     else:
@@ -3100,7 +325,6 @@ def run():
     logger.configure(handlers=[{'sink': sink, 'format': '<green>{time:HH:mm:ss}</green> | <level>{message}</level>', 'level': logger_level}])
 
     logger.info(f'Starting neocr version {get_current_version()}')
-    load_not_essential_libraries()
     logger.info(f'Latest available version: {get_latest_version()}')
     if config.has_config:
         logger.info('Parsed config file')
@@ -3112,117 +336,89 @@ def run():
     if sys.platform == 'darwin':
         ensure_macos_permissions()
 
-    global paused
-    global notifier
-    global auto_pause_handler
-    global clipboard_thread
-    global websocket_server_thread
-    global screenshot_thread
-    global image_queue
-    global coordinate_selector_event
-    non_path_inputs = ('screencapture', 'clipboard', 'websocket', 'unixsocket', 'obs')
+    if config.get_general('pause_at_startup'):
+        state.paused.set()
+    auto_pause = config.get_general('auto_pause')
+    if auto_pause != 0:
+        state.auto_pause_handler = AutopauseTimer()
+
     read_from = config.get_general('read_from')
     read_from_secondary = config.get_general('read_from_secondary')
     read_from_path = None
     read_from_readable = []
     write_to = config.get_general('write_to')
-    paused = threading.Event()
-    if config.get_general('pause_at_startup'):
-        paused.set()
-    auto_pause = config.get_general('auto_pause')
-    clipboard_thread = None
-    websocket_server_thread = None
-    screenshot_thread = None
     directory_watcher_thread = None
     unix_socket_server = None
+    unix_socket_server_thread = None
     key_combo_listener = None
-    auto_pause_handler = None
     combo_pause = config.get_general('combo_pause')
     combo_engine_switch = config.get_general('combo_engine_switch')
     wayland_use_wlclipboard = config.get_general('wayland_use_wlclipboard')
-    screen_capture_periodic = False
+    screen_capture_delay_seconds = config.get_general('screen_capture_delay_seconds')
+    screen_capture_combo = config.get_general('screen_capture_combo')
+    last_screenshot_time = 0
     screen_capture_on_combo = False
-    coordinate_selector_event = threading.Event()
-    image_queue = queue.Queue()
-    key_combos = {}
+    delete_images = config.get_general('delete_images')
 
     if combo_pause != '':
-        key_combos[combo_pause] = state_handlers.pause_handler
+        state.key_combos[combo_pause] = state.state_handlers.pause_handler
     if combo_engine_switch != '':
-        key_combos[combo_engine_switch] = state_handlers.engine_change_handler
+        state.key_combos[combo_engine_switch] = state.state_handlers.engine_change_handler
 
     if is_wayland and not wayland_use_wlclipboard and ('clipboard' in (read_from, read_from_secondary) or write_to == 'clipboard'):
-        clipboard_thread = WaylandClipboardThread('clipboard' in (read_from, read_from_secondary))
-        clipboard_thread.start()
+        state.clipboard_thread = WaylandClipboardThread('clipboard' in (read_from, read_from_secondary))
+        state.clipboard_thread.start()
     if 'websocket' in (read_from, read_from_secondary) or write_to == 'websocket':
         websocket_port = config.get_general('websocket_port')
         logger.info(f'Starting websocket server on port {websocket_port}')
-        websocket_server_thread = WebsocketServerThread('websocket' in (read_from, read_from_secondary))
-        websocket_server_thread.start()
+        state.websocket_server_thread = WebsocketServerThread('websocket' in (read_from, read_from_secondary))
+        state.websocket_server_thread.start()
     if 'screencapture' in (read_from, read_from_secondary) and 'obs' in (read_from, read_from_secondary):
         exit_with_error('read_from and read_from_secondary cannot both be "obs" and "screencapture" at the same time')
     if 'screencapture' in (read_from, read_from_secondary) or 'obs' in (read_from, read_from_secondary):
-        global screenshot_request_queue
-        screen_capture_delay_seconds = config.get_general('screen_capture_delay_seconds')
-        screen_capture_combo = config.get_general('screen_capture_combo')
-        last_screenshot_time = 0
         if tray_enabled or screen_capture_combo != '':
             screen_capture_on_combo = True
         if screen_capture_combo != '':
-            key_combos[screen_capture_combo] = lambda: screenshot_request_queue.put(True)
+            state.key_combos[screen_capture_combo] = lambda: state.screenshot_request_queue.put(True)
         if screen_capture_delay_seconds != -1:
-            global periodic_screenshot_queue
-            periodic_screenshot_queue = queue.Queue()
-            screen_capture_periodic = True
-        if not (screen_capture_on_combo or screen_capture_periodic):
+            state.periodic_screenshot_queue = queue.Queue()
+            state.screen_capture_periodic = True
+        if not (screen_capture_on_combo or state.screen_capture_periodic):
             exit_with_error('tray_enabled, screen_capture_delay_seconds or screen_capture_combo need to be valid values')
-        screenshot_request_queue = queue.Queue()
-    if 'screencapture' in (read_from, read_from_secondary): 
+    if 'screencapture' in (read_from, read_from_secondary):
         coordinate_selector_combo = config.get_general('coordinate_selector_combo')
         if coordinate_selector_combo != '':
-            key_combos[coordinate_selector_combo] = lambda: coordinate_selector_event.set()
-        screenshot_thread = ScreenshotThread()
-        screenshot_thread.start()
+            state.key_combos[coordinate_selector_combo] = lambda: state.coordinate_selector_event.set()
+        state.screenshot_thread = ScreenshotThread()
+        state.screenshot_thread.start()
         read_from_readable.append('screen capture')
     if 'obs' in (read_from, read_from_secondary):
-        screenshot_thread = OBSScreenshotThread()
-        screenshot_thread.start()
+        state.screenshot_thread = OBSScreenshotThread()
+        state.screenshot_thread.start()
         read_from_readable.append('OBS screen capture')
     if 'websocket' in (read_from, read_from_secondary):
         read_from_readable.append('websocket')
     if 'unixsocket' in (read_from, read_from_secondary):
-        if sys.platform == 'win32':
-            exit_with_error('"unixsocket" is not currently supported on Windows')
-        socket_path = Path('/tmp/neocr.sock')
-        if socket_path.exists():
-            try:
-                test_socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                test_socket.connect(str(socket_path))
-                test_socket.close()
-                exit_with_error('Unix domain socket is already in use')
-            except ConnectionRefusedError:
-                socket_path.unlink()
-        unix_socket_server = socketserver.ThreadingUnixStreamServer(str(socket_path), UnixSocketRequestHandler)
-        unix_socket_server_thread = threading.Thread(target=unix_socket_server.serve_forever, daemon=True)
-        unix_socket_server_thread.start()
+        unix_socket_server, unix_socket_server_thread = start_unix_socket_server()
+        if unix_socket_server is None:
+            return
         read_from_readable.append('unix socket')
     if 'clipboard' in (read_from, read_from_secondary):
-        if not clipboard_thread:
-            clipboard_thread = ClipboardThread()
-            clipboard_thread.start()
+        if not state.clipboard_thread:
+            state.clipboard_thread = ClipboardThread()
+            state.clipboard_thread.start()
         read_from_readable.append('clipboard')
-    if any(i and i not in non_path_inputs for i in (read_from, read_from_secondary)):
-        if all(i and i not in non_path_inputs for i in (read_from, read_from_secondary)):
+    if any(i and i not in _non_path_inputs for i in (read_from, read_from_secondary)):
+        if all(i and i not in _non_path_inputs for i in (read_from, read_from_secondary)):
             exit_with_error("read_from and read_from_secondary can't both be directory paths")
-        delete_images = config.get_general('delete_images')
-        read_from_path = Path(read_from) if read_from not in non_path_inputs else Path(read_from_secondary)
+        read_from_path = Path(read_from) if read_from not in _non_path_inputs else Path(read_from_secondary)
         if not read_from_path.is_dir():
             exit_with_error('read_from and read_from_secondary must be either "websocket", "unixsocket", "clipboard", "screencapture", or a path to a directory')
         directory_watcher_thread = DirectoryWatcher(read_from_path)
         directory_watcher_thread.start()
         read_from_readable.append(f'directory {read_from_path}')
 
-    output_result = OutputResult()
+    state.output_result = OutputResult()
 
     if write_to in ('clipboard', 'websocket'):
         write_to_readable = write_to
@@ -3234,94 +430,73 @@ def run():
         else:
             try:
                 path.mkdir(parents=True, exist_ok=True)
-            except:
+            except Exception:
                 exit_with_error(f"Couldn't create directory {write_to}")
         write_to_readable = f'directory {write_to}'
 
     process_queue = (any(i in ('clipboard', 'websocket', 'unixsocket') for i in (read_from, read_from_secondary)) or read_from_path or screen_capture_on_combo)
-    if auto_pause != 0:
-        auto_pause_handler = AutopauseTimer()
 
-    global engine_instances
-    global engine_keys
-    global engine_index
-    global engine_index_2
-    output_format = config.get_general('output_format')
-    engines_setting = config.get_general('engines')
-    default_engine_setting = config.get_general('engine')
-    secondary_engine_setting = config.get_general('engine_secondary')
-    language = config.get_general('language')
-    engine_instances = []
-    config_engines = []
-    engine_keys = []
-    engine_names = []
-    default_engine = ''
-    engine_secondary = ''
+    try:
+        from desktop_notifier.sync import DesktopNotifierSync
+        state.notifier = DesktopNotifierSync()
+    except Exception:
+        state.notifier = None
 
-    if len(engines_setting) > 0:
-        for config_engine in engines_setting.split(','):
-            config_engines.append(config_engine.strip().lower())
+    engine_instances, engine_keys = load_engines()
+    state.engine_instances = engine_instances
+    state.engine_keys = engine_keys
 
-    for _,engine_class in sorted(inspect.getmembers(sys.modules[__name__], lambda x: hasattr(x, '__module__') and x.__module__ and __package__ + '.ocr' in x.__module__ and inspect.isclass(x) and hasattr(x, 'name'))):
-        if not terminated.is_set() and (len(config_engines) == 0 or engine_class.name in config_engines):
-            if output_format == 'json' and not engine_class.coordinate_support:
-                logger.warning(f'Skipping {engine_class.readable_name} as it does not support JSON output')
-                continue
-
-            if not engine_class.config_entry:
-                if engine_class.manual_language:
-                    engine_instance = engine_class(language=language)
-                else:
-                    engine_instance = engine_class()
-            else:
-                if engine_class.manual_language:
-                    engine_instance = engine_class(config=config.get_engine(engine_class.config_entry), language=language)
-                else:
-                    engine_instance = engine_class(config=config.get_engine(engine_class.config_entry))
-
-            if engine_instance.available:
-                engine_instances.append(engine_instance)
-                engine_keys.append(engine_class.key)
-                engine_names.append(engine_class.readable_name)
-                if default_engine_setting == engine_class.name:
-                    default_engine = engine_class.key
-                if secondary_engine_setting == engine_class.name and engine_class.local and engine_class.coordinate_support:
-                    engine_secondary = engine_class.key
-
-    if terminated.is_set():
+    if state.terminated.is_set():
         exit_with_error(None)
-
     if len(engine_keys) == 0:
-        exit_with_error('No engines available!')
+        exit_with_error('No engines available! (run neocr --list-engines to see all supported engines and their requirements)')
 
-    if default_engine_setting and not default_engine:
-        logger.warning("Couldn't find selected engine, using the first one in the list")
-
-    if secondary_engine_setting and not engine_secondary:
-        logger.warning("Couldn't find selected secondary engine, make sure it's enabled, local and has JSON format support. Disabling two pass processing")
-
-    engine_index = engine_keys.index(default_engine) if default_engine != '' else 0
-    engine_index_2 = engine_keys.index(engine_secondary) if engine_secondary != '' else -1
-
-    notifier = DesktopNotifierSync()
+    default_engine_setting = (config.get_general('engine') or '').strip().lower()
+    secondary_engine_setting = (config.get_general('engine_secondary') or '').strip().lower()
+    engine_index = 0
+    engine_index_2 = -1
+    if default_engine_setting:
+        for i, pipeline in enumerate(engine_instances):
+            if pipeline.name == default_engine_setting or (pipeline.unified is not None and pipeline.unified.name == default_engine_setting):
+                engine_index = i
+                break
+        else:
+            logger.warning("Couldn't find selected engine, using the first one in the list")
+    if secondary_engine_setting:
+        for i, pipeline in enumerate(engine_instances):
+            if (pipeline.name == secondary_engine_setting or (pipeline.unified is not None and pipeline.unified.name == secondary_engine_setting)) \
+                    and pipeline.local and pipeline.threading_support:
+                engine_index_2 = i
+                break
+        else:
+            logger.warning("Couldn't find selected secondary engine, make sure it's enabled, local and supports threading. Disabling two pass processing")
+    state.engine_index = engine_index
+    state.engine_index_2 = engine_index_2
+    state.language = config.get_general('language')
+    _sync_active_engine_config()
 
     if tray_enabled:
-        if not is_bundled:
+        from .tray_icon import start_full_tray
+        if not state.is_bundled:
             logger.info('Starting tray icon')
-        is_screenshot_thread = isinstance(screenshot_thread, ScreenshotThread) if screenshot_thread else False
-        is_obs_screenshot_thread = isinstance(screenshot_thread, OBSScreenshotThread) if screenshot_thread else False
-        start_full_tray(tray_result_queue, tray_command_queue, engine_names, engine_index, paused.is_set(), is_screenshot_thread, is_obs_screenshot_thread)
-        if not is_bundled:
-            tray_user_input_thread.start()
+        is_screenshot_thread = isinstance(state.screenshot_thread, ScreenshotThread) if state.screenshot_thread else False
+        is_obs_screenshot_thread = isinstance(state.screenshot_thread, OBSScreenshotThread) if state.screenshot_thread else False
+        engine_names = [p.readable_name for p in engine_instances]
+        start_full_tray(state.tray_result_queue, state.tray_command_queue, engine_names, state.engine_index, state.paused.is_set(), is_screenshot_thread, is_obs_screenshot_thread)
+        if not state.is_bundled:
+            threading.Thread(target=tray_user_input_thread_run, args=(log_buffer,), daemon=True).start()
 
-    if not is_bundled:
-        signal.signal(signal.SIGINT, state_handlers.terminate_handler)
-        user_input_thread = threading.Thread(target=user_input_thread_run, daemon=True)
-        user_input_thread.start()
+    if not state.is_bundled:
+        signal.signal(signal.SIGINT, state.state_handlers.terminate_handler)
+        threading.Thread(target=user_input_thread_run, daemon=True).start()
 
-    if len(key_combos) > 0:
-        key_combo_listener = keyboard.GlobalHotKeys(key_combos)
-        key_combo_listener.start()
+    if len(state.key_combos) > 0:
+        try:
+            from pynputfix import keyboard
+            key_combo_listener = keyboard.GlobalHotKeys(state.key_combos)
+            key_combo_listener.start()
+        except Exception as e:
+            logger.warning(f'Could not start key combo listener: {e}')
 
     if sys.platform == 'win32':
         event_name = 'neocr_running'
@@ -3334,8 +509,10 @@ def run():
                 logger.warning(event_name + ' event already exists (another instance might be running)')
             elif not running_event_handle:
                 logger.warning(f'Failed to create {event_name} event. Error code: {last_error}')
+        lock_fd = None
     else:
         lock_file = '/tmp/neocr.lock'
+        lock_fd = None
         try:
             lock_fd = os.open(lock_file, os.O_CREAT | os.O_WRONLY)
             try:
@@ -3360,26 +537,36 @@ def run():
             try:
                 fcntl.lockf(lock_fd, fcntl.LOCK_UN)
                 os.close(lock_fd)
-                os.unlink(lock_file)
-            except:
+                os.unlink('/tmp/neocr.lock')
+            except Exception:
                 pass
 
     atexit.register(event_lock_cleanup)
 
-    if not terminated.is_set():
-        logger.opt(colors=True).info(f"Reading from {' and '.join(read_from_readable)}, writing to {write_to_readable} using <cyan>{engine_instances[engine_index].readable_name}</>{' (paused)' if paused.is_set() else ''}")
+    if not state.terminated.is_set():
+        logger.opt(colors=True).info(f"Reading from {' and '.join(read_from_readable)}, writing to {write_to_readable} using <cyan>{engine_instances[state.engine_index].readable_name}</>{' (paused)' if state.paused.is_set() else ''}")
 
-    while not terminated.is_set():
+    while not state.terminated.is_set():
         img = None
         skip_waiting = False
         filter_text = False
         auto_pause = True
         notify = False
+        request_config = None
 
         if process_queue:
             try:
-                img, is_screen_capture, screen_capture_properties = image_queue.get_nowait()
-                if not screen_capture_periodic and is_screen_capture:
+                item = state.image_queue.get_nowait()
+                if len(item) == 4:
+                    img, is_screen_capture, screen_capture_properties, request = item
+                    pipeline = get_or_build_request_pipeline(request or {})
+                    if pipeline is None or not pipeline.available:
+                        logger.warning('Ignoring request: requested engine configuration is not available')
+                        continue
+                    request_config = pipeline
+                else:
+                    img, is_screen_capture, screen_capture_properties = item
+                if not state.screen_capture_periodic and is_screen_capture:
                     filter_text = True
                 if is_screen_capture:
                     auto_pause = False
@@ -3387,51 +574,43 @@ def run():
             except queue.Empty:
                 pass
 
-        if img is None and screen_capture_periodic:
-            if (not paused.is_set()) and (time.monotonic() - last_screenshot_time) > screen_capture_delay_seconds:
-                if periodic_screenshot_queue.empty() and screenshot_request_queue.empty():
-                    screenshot_request_queue.put(False)
+        if img is None and state.screen_capture_periodic:
+            if (not state.paused.is_set()) and (time.monotonic() - last_screenshot_time) > screen_capture_delay_seconds:
+                if state.periodic_screenshot_queue.empty() and state.screenshot_request_queue.empty():
+                    state.screenshot_request_queue.put(False)
                 try:
-                    img, screen_capture_properties = periodic_screenshot_queue.get(timeout=0.5)
+                    img, screen_capture_properties = state.periodic_screenshot_queue.get(timeout=0.5)
                     filter_text = True
                     last_screenshot_time = time.monotonic()
                 except queue.Empty:
                     skip_waiting = True
-                    pass
 
-        if img:
-            output_result(img, screen_capture_properties, filter_text, auto_pause, notify)
+        if img is not None:
+            state.output_result(img, screen_capture_properties, filter_text, auto_pause, notify, request_config=request_config)
             if isinstance(img, Path) and delete_images:
                 Path.unlink(img)
 
-        if not img and not skip_waiting:
+        if img is None and not skip_waiting:
             time.sleep(0.1)
 
-    if not is_bundled:
-        user_input_thread.join()
-    if tray_enabled:
-        if is_bundled:
-            wait_for_tray_process()
-            tray_user_input_thread.join()
-        else:
-            tray_user_input_thread.join()
-            terminate_tray_process_if_running(tray_command_queue)
-    output_result.second_pass_thread.stop()
-    if auto_pause_handler:
-        auto_pause_handler.stop()
-    if websocket_server_thread:
-        websocket_server_thread.stop_server()
-        websocket_server_thread.join()
-    if clipboard_thread:
+    state.output_result.second_pass_thread.stop()
+    if state.auto_pause_handler:
+        state.auto_pause_handler.stop()
+    if state.websocket_server_thread:
+        state.websocket_server_thread.stop_server()
+        state.websocket_server_thread.join()
+    if state.clipboard_thread:
         if sys.platform == 'win32':
-            win32api.PostThreadMessage(clipboard_thread.thread_id, win32con.WM_QUIT, 0, 0)
-        clipboard_thread.join()
+            import win32api
+            import win32con
+            win32api.PostThreadMessage(state.clipboard_thread.thread_id, win32con.WM_QUIT, 0, 0)
+        state.clipboard_thread.join()
     if directory_watcher_thread:
         directory_watcher_thread.join()
     if unix_socket_server:
         unix_socket_server.shutdown()
         unix_socket_server_thread.join()
-    if screenshot_thread:
-        screenshot_thread.join()
+    if state.screenshot_thread:
+        state.screenshot_thread.join()
     if key_combo_listener:
         key_combo_listener.stop()

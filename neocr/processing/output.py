@@ -1,0 +1,384 @@
+"""
+Result post-processing and output: OCR result -> text/JSON -> sink
+(clipboard, websocket, file). Includes the two-pass screen capture
+re-OCR worker and the auto-pause countdown.
+"""
+
+import json
+import os
+import queue
+import re
+import sys
+import threading
+import time
+from dataclasses import asdict
+from datetime import datetime
+from pathlib import Path
+
+from loguru import logger
+
+from ..config import config
+from ..state import state
+from .text_filtering import TextFiltering
+
+is_wayland = sys.platform == 'linux' and 'wayland' in os.environ.get('XDG_SESSION_TYPE', '')
+
+
+def are_images_identical(img1, img2):
+    if None in (img1, img2):
+        return False
+    return img1.size == img2.size and img1.mode == img2.mode and img1.tobytes() == img2.tobytes()
+
+
+def get_notification_urgency():
+    try:
+        from desktop_notifier.base import Urgency
+    except ImportError:
+        return None
+    if sys.platform == 'win32':
+        return Urgency.Low
+    return Urgency.Normal
+
+
+class AutopauseTimer:
+    def __init__(self):
+        self.timeout = config.get_general('auto_pause')
+        self.timer_thread = threading.Thread(target=self._countdown, daemon=True)
+        self.running = True
+        self.countdown_active = threading.Event()
+        self.allow_auto_pause = threading.Event()
+        self.seconds_remaining = 0
+        self.lock = threading.Lock()
+        self.timer_thread.start()
+
+    def start_timer(self):
+        with self.lock:
+            self.seconds_remaining = self.timeout
+        self.allow_auto_pause.set()
+        self.countdown_active.set()
+
+    def stop_timer(self):
+        self.countdown_active.clear()
+        self.allow_auto_pause.set()
+
+    def stop(self):
+        self.running = False
+        self.allow_auto_pause.set()
+        self.countdown_active.set()
+        if self.timer_thread.is_alive():
+            self.timer_thread.join()
+
+    def _countdown(self):
+        while self.running:
+            self.countdown_active.wait()
+            if not self.running:
+                break
+
+            while self.running and self.countdown_active.is_set() and self.seconds_remaining > 0:
+                time.sleep(1)
+                with self.lock:
+                    self.seconds_remaining -= 1
+
+            self.allow_auto_pause.wait()
+
+            if self.running and self.countdown_active.is_set() and self.seconds_remaining == 0:
+                self.countdown_active.clear()
+                if not (state.paused.is_set() or state.terminated.is_set()):
+                    state.state_handlers.pause_handler(True, True)
+
+
+class SecondPassThread:
+    """Re-OCRs changed screen regions with the primary pipeline, off-thread."""
+
+    def __init__(self):
+        self.input_queue = queue.Queue()
+        self.output_queue = queue.Queue()
+        self.ocr_thread = None
+        self.running = False
+
+    def start(self):
+        if self.ocr_thread is None or not self.ocr_thread.is_alive():
+            self.running = True
+            self.ocr_thread = threading.Thread(target=self._process_ocr, daemon=True)
+            self.ocr_thread.start()
+
+    def stop(self):
+        self.running = False
+        if self.ocr_thread and self.ocr_thread.is_alive():
+            self.ocr_thread.join()
+        while not self.input_queue.empty():
+            self.input_queue.get()
+        while not self.output_queue.empty():
+            self.output_queue.get()
+
+    def _process_ocr(self):
+        while self.running:
+            try:
+                img, engine_index_local, recovered_lines_count = self.input_queue.get(timeout=0.5)
+
+                engine_instance = state.engine_instances[engine_index_local]
+                start_time = time.monotonic()
+                res, result_data = engine_instance(img)
+                end_time = time.monotonic()
+
+                self.output_queue.put((engine_instance.readable_name, res, result_data, end_time - start_time, recovered_lines_count))
+            except queue.Empty:
+                continue
+
+    def submit_task(self, img, engine_index_local, recovered_lines_count):
+        self.input_queue.put((img, engine_index_local, recovered_lines_count))
+
+    def get_result(self):
+        try:
+            return self.output_queue.get_nowait()
+        except queue.Empty:
+            return None
+
+
+class OutputResult:
+    def __init__(self):
+        self.screen_capture_periodic = config.get_general('screen_capture_delay_seconds') != -1
+        self.json_output = config.get_general('output_format') == 'json'
+        self.verbosity = config.get_general('verbosity')
+        self.notifications = config.get_general('notifications')
+        self.reorder_text = config.get_general('reorder_text')
+        self.line_separator = '' if config.get_general('join_lines') else config.get_general('line_separator').encode().decode('unicode_escape')
+        self.paragraph_separator = '' if config.get_general('join_paragraphs') else config.get_general('paragraph_separator').encode().decode('unicode_escape')
+        self.write_to = config.get_general('write_to')
+        self.wayland_use_wlclipboard = config.get_general('wayland_use_wlclipboard')
+        self.filtering = TextFiltering()
+        self.second_pass_thread = SecondPassThread()
+        self.previous_image = None
+
+    def _post_process(self, text):
+        import jaconv
+
+        paragraphs = []
+
+        current_paragraph = []
+        for line in text:
+            if line == '\n':
+                if current_paragraph:
+                    paragraph = self.line_separator.join(current_paragraph)
+                    paragraphs.append(paragraph)
+                    current_paragraph = []
+                continue
+            line = line.replace('…', '...')
+            line = re.sub('[・.]{2,}', lambda x: (x.end() - x.start()) * '.', line)
+            is_cj_text = self.filtering.cj_regex.search(line)
+            if is_cj_text:
+                current_paragraph.append(jaconv.h2z(''.join(line.split()), ascii=True, digit=True))
+            else:
+                current_paragraph.append(re.sub(r'\s+', ' ', line).strip())
+
+        if current_paragraph:
+            paragraph = self.line_separator.join(current_paragraph)
+            paragraphs.append(paragraph)
+
+        text = self.paragraph_separator.join(paragraphs)
+        return text
+
+    def _extract_lines_from_result(self, result_data):
+        lines = []
+        for p in result_data.paragraphs:
+            for l in p.lines:
+                lines.append(self.filtering.get_line_text(l).strip())
+            lines.append('\n')
+        return lines
+
+    def _copy_to_clipboard(self, string):
+        if sys.platform == 'win32':
+            import pywintypes
+            import win32clipboard
+            import win32con
+            wait_counter = 0
+            while True:
+                try:
+                    win32clipboard.OpenClipboard()
+                    break
+                except pywintypes.error:
+                    pass
+                if wait_counter == 3:
+                    return
+                time.sleep(0.1)
+                wait_counter += 1
+            try:
+                win32clipboard.EmptyClipboard()
+                win32clipboard.SetClipboardData(win32con.CF_UNICODETEXT, string)
+            except pywintypes.error:
+                pass
+            try:
+                win32clipboard.CloseClipboard()
+            except pywintypes.error:
+                pass
+        elif sys.platform == 'darwin':
+            import objc
+            from AppKit import NSPasteboard, NSString
+            with objc.autorelease_pool():
+                pb = NSPasteboard.generalPasteboard()
+                pb.clearContents()
+                ns_string = NSString.stringWithString_(string)
+                pb.writeObjects_([ns_string])
+        elif is_wayland and not self.wayland_use_wlclipboard:
+            state.clipboard_thread.copy_text(string)
+        else:
+            import pyperclip
+            pyperclip.copy(string)
+
+    def _send_output(self, img_or_path, string):
+        if self.write_to == 'websocket':
+            state.websocket_server_thread.send_text(string)
+        elif self.write_to == 'clipboard':
+            self._copy_to_clipboard(string)
+        else:
+            if isinstance(img_or_path, Path):
+                file_name = img_or_path.name
+            else:
+                file_name = datetime.now().strftime('%Y-%m-%d-%H-%M-%S')
+            extension = '.json' if self.json_output else '.txt'
+            file_path = Path(self.write_to) / (str(file_name) + extension)
+            with file_path.open('a', encoding='utf-8') as f:
+                f.write(string)
+
+    def __call__(self, img_or_path, screen_capture_properties, filter_text, auto_pause, notify, request_config=None):
+        engine_index_local = state.engine_index
+        engine_instance = state.engine_instances[engine_index_local]
+        if request_config is not None:
+            engine_instance = request_config
+        two_pass_processing_active = False
+        result_data = None
+
+        skip_ocr = False
+        if filter_text and are_images_identical(img_or_path, self.previous_image):
+            skip_ocr = True
+
+        if filter_text and self.screen_capture_periodic and request_config is None:
+            if state.engine_index_2 != -1 and state.engine_index_2 != engine_index_local and engine_instance.threading_support:
+                two_pass_processing_active = True
+                engine_instance_2 = state.engine_instances[state.engine_index_2]
+                engine_name = engine_instance_2.readable_name
+                if skip_ocr and engine_name == self.previous_engine_name:
+                    res2 = True
+                    result_data_2 = self.previous_result_data
+                    processing_time = self.previous_processing_time
+                else:
+                    start_time = time.monotonic()
+                    res2, result_data_2 = engine_instance_2(img_or_path)
+                    end_time = time.monotonic()
+                    processing_time = end_time - start_time
+                    if res2:
+                        self.previous_image = img_or_path
+                        self.previous_result_data = result_data_2
+                        self.previous_processing_time = processing_time
+                        self.previous_engine_name = engine_name
+
+                if not res2:
+                    logger.opt(colors=True).warning(f'<cyan>{engine_name}</> reported an error after {processing_time:0.03f}s: {{}}', result_data_2)
+                else:
+                    changed_lines_count, recovered_lines_count, changed_regions_image = self.filtering.find_changed_lines(img_or_path, result_data_2)
+
+                    if changed_lines_count or recovered_lines_count:
+                        if self.verbosity != 0:
+                            logger.opt(colors=True).info(f"<cyan>{engine_name}</> found {changed_lines_count + recovered_lines_count} changed line(s) in {processing_time:0.03f}s, re-OCRing with <cyan>{engine_instance.readable_name}</>")
+
+                        if changed_regions_image:
+                            img_or_path = changed_regions_image
+
+                        self.second_pass_thread.start()
+                        self.second_pass_thread.submit_task(img_or_path, engine_index_local, recovered_lines_count)
+
+                second_pass_result = self.second_pass_thread.get_result()
+                if second_pass_result:
+                    engine_name, res, result_data, processing_time, recovered_lines_count = second_pass_result
+                    skip_ocr = False
+                else:
+                    return
+            else:
+                self.second_pass_thread.stop()
+
+        if state.auto_pause_handler and auto_pause:
+            state.auto_pause_handler.allow_auto_pause.clear()
+
+        if not result_data:
+            engine_name = engine_instance.readable_name
+            if skip_ocr and engine_name == self.previous_engine_name:
+                res = True
+                result_data = self.previous_result_data
+                processing_time = self.previous_processing_time
+            else:
+                start_time = time.monotonic()
+                res, result_data = engine_instance(img_or_path)
+                end_time = time.monotonic()
+                processing_time = end_time - start_time
+                if filter_text and (not two_pass_processing_active) and res:
+                    self.previous_image = img_or_path
+                    self.previous_result_data = result_data
+                    self.previous_processing_time = processing_time
+                    self.previous_engine_name = engine_name
+            recovered_lines_count = 0
+
+        if not res:
+            if state.auto_pause_handler and auto_pause:
+                state.auto_pause_handler.stop_timer()
+            logger.opt(colors=True).warning(f'<cyan>{engine_name}</> reported an error after {processing_time:0.03f}s: {{}}', result_data)
+            return
+
+        from ..pipeline.data_types import OcrResult
+        if isinstance(result_data, OcrResult):
+            if result_data.paragraphs or result_data.whole_image_texts is None:
+                if screen_capture_properties:
+                    x, y, window_handle, window_x, window_y, window_scale = screen_capture_properties
+                    if window_scale != 1:
+                        result_data.image_properties.width = int(result_data.image_properties.width * window_scale)
+                        result_data.image_properties.height = int(result_data.image_properties.height * window_scale)
+                    if x is not None and y is not None:
+                        result_data.image_properties.x = int(x)
+                        result_data.image_properties.y = int(y)
+                    if window_handle:
+                        result_data.image_properties.window_handle = int(window_handle)
+                    if window_x is not None and window_y is not None:
+                        result_data.image_properties.window_x = int(window_x)
+                        result_data.image_properties.window_y = int(window_y)
+                if self.reorder_text:
+                    result_data = self.filtering.order_paragraphs_and_lines(result_data, filter_text)
+                result_data_text = self._extract_lines_from_result(result_data)
+            else:
+                result_data_text = result_data.whole_image_texts
+        else:
+            result_data_text = result_data
+
+        if filter_text:
+            changed_lines, changed_lines_count = self.filtering.find_changed_lines_text(result_data_text, two_pass_processing_active, recovered_lines_count)
+            if self.screen_capture_periodic and not changed_lines_count:
+                if state.auto_pause_handler and auto_pause:
+                    state.auto_pause_handler.allow_auto_pause.set()
+                return
+            output_text = self._post_process(changed_lines)
+        else:
+            output_text = self._post_process(result_data_text)
+
+        if self.json_output:
+            output_string = json.dumps(asdict(result_data), ensure_ascii=False)
+        else:
+            output_string = output_text
+
+        if self.verbosity != 0:
+            if self.verbosity < -1:
+                log_message = ': ' + output_text
+            elif self.verbosity == -1:
+                log_message = ''
+            else:
+                log_message = ': ' + (output_text if len(output_text) <= self.verbosity else output_text[:self.verbosity] + '[...]')
+
+            logger.opt(colors=True).info(f'Text recognized in {processing_time:0.03f}s using <cyan>{engine_name}</>{{}}', log_message)
+
+        if notify and self.notifications:
+            state.notifier.send(title='neocr', message='Text recognized: ' + output_text, urgency=get_notification_urgency())
+
+        self._send_output(img_or_path, output_string)
+
+        if state.auto_pause_handler and auto_pause:
+            if not state.paused.is_set():
+                state.auto_pause_handler.start_timer()
+            else:
+                state.auto_pause_handler.stop_timer()

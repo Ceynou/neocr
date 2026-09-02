@@ -145,6 +145,7 @@ class OcrResult:
     image_properties: ImageProperties
     engine_capabilities: EngineCapabilities
     paragraphs: List[Paragraph] = field(default_factory=list)
+    whole_image_texts: Optional[List[str]] = None  # Recognizer-only pipelines (no coordinates) fill this instead
 
 
 @dataclass

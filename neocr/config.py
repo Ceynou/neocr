@@ -24,12 +24,22 @@ parser.add_argument('-rs', '--read_from_secondary', type=str, default=argparse.S
                     help="Optional secondary source to read input images from. Same options as read_from, but they can't both be directory paths.")
 parser.add_argument('-w', '--write_to', type=str, default=argparse.SUPPRESS,
                     help='Where to save recognized texts to. Can be either "clipboard", "websocket", or a path to a directory to write text/json files to.')
-parser.add_argument('-el', '--engines', type=str, default=argparse.SUPPRESS,
-                    help='OCR engines to load, separated by commas. Available: "mangaocr", "mangaocrs", "glens", "bing", "gvision", "screenai", "avision", "alivetext", "azure", "winrtocr", "oneocr", "ndlocrlite", "easyocr", "rapidocr", "ocrspace".')
+parser.add_argument('-det', '--detector', type=str, default=argparse.SUPPRESS,
+                    help='Text detector engine to use for the two-step crop pipeline. Run with --list-engines to see the available engines.')
+parser.add_argument('-rec', '--recognizer', type=str, default=argparse.SUPPRESS,
+                    help='Text recognizer engine to use. Can be paired with any detector. Run with --list-engines to see the available engines.')
 parser.add_argument('-e', '--engine', type=str, default=argparse.SUPPRESS,
-                    help='OCR engine to use.')
+                    help='Unified OCR engine to use (single-pass detection+recognition). Takes precedence over --detector/--recognizer.')
+parser.add_argument('-el', '--engines', type=str, default=argparse.SUPPRESS,
+                    help='OCR engine configurations to load, separated by commas. Each entry is either a unified engine name or detector/recognizer names joined by a + (e.g. "glens,ctd+manga_ocr"). The first one is used by default.')
 parser.add_argument('-es', '--engine_secondary', type=str, default=argparse.SUPPRESS,
-                    help='Local OCR engine to use for two-pass screen capture processing.')
+                    help='Local OCR engine configuration to use for two-pass screen capture processing.')
+parser.add_argument('-cpm', '--crop_padding_mode', type=str, default=argparse.SUPPRESS,
+                    help='How detector boxes are padded before cropping: "contact" (default, dilate up to a cap stopping halfway to neighbouring boxes), "uniform" or "none".')
+parser.add_argument('-cpr', '--crop_padding_ratio', type=float, default=argparse.SUPPRESS,
+                    help='Padding ratio (fraction of the box short side) used with contact/uniform crop padding. Default 0.3.')
+parser.add_argument('--list-engines', action='store_true',
+                    help='List all available detector, recognizer and unified engines with their capabilities and languages, then exit.')
 parser.add_argument('-p', '--pause_at_startup', type=str2bool, nargs='?', const=True, default=argparse.SUPPRESS,
                     help='Pause at startup.')
 parser.add_argument('-d', '--delete_images', type=str2bool, nargs='?', const=True, default=argparse.SUPPRESS,
@@ -115,12 +125,16 @@ class Config:
         'read_from_secondary': '',
         'write_to': 'clipboard',
         'engine': '',
+        'detector': '',
+        'recognizer': '',
+        'engines': [],
         'engine_secondary': '',
+        'crop_padding_mode': 'contact',
+        'crop_padding_ratio': 0.3,
         'pause_at_startup': False,
         'auto_pause' : 0,
         'delete_images': False,
         'skip_existing_images': False,
-        'engines': [],
         'delay_seconds': 0.5,
         'websocket_port': 7331,
         'obs_host': 'localhost',

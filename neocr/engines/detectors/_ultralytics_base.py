@@ -15,15 +15,32 @@ from ...pipeline.utils import input_to_pil_image, rectangle_to_bounding_box
 class UltralyticsDetectorMixin:
     """Common detect_bboxes implementation for engines wrapping `ultralytics.YOLO`."""
 
-    def _load_yolo(self, model_path, config):
+    def _load_yolo(self, model_path, params):
         from ultralytics import YOLO
-        device = config.get('device', 'cpu')
-        if config.get('force_cpu', False):
-            device = 'cpu'
+        device = params.get('device', 'auto')
+        if params.get('force_cpu', False) or device == 'auto':
+            if device == 'auto':
+                device = self._auto_device()
         self.yolo = YOLO(str(model_path))
         self.device = device
-        self.imgsz = int(config.get('imgsz', 1024))
-        self.conf_threshold = float(config.get('conf_threshold', 0.25))
+        self.imgsz = int(params.get('imgsz', 1024))
+        self.conf_threshold = float(params.get('conf_threshold', 0.25))
+        self.iou = float(params.get('iou', 0.7))
+        self.max_det = int(params.get('max_det', 300))
+        self.agnostic_nms = bool(params.get('agnostic_nms', False))
+        self.half = bool(params.get('half', False))
+
+    @staticmethod
+    def _auto_device():
+        try:
+            import torch
+            if torch.cuda.is_available():
+                return 'cuda'
+            if hasattr(torch.backends, 'mps') and torch.backends.mps.is_available():
+                return 'mps'
+        except ImportError:
+            pass
+        return 'cpu'
 
     def detect_bboxes(self, image) -> OcrDetectionResult:
         img, is_path = input_to_pil_image(image)
@@ -37,13 +54,19 @@ class UltralyticsDetectorMixin:
 
     def _detect(self, img: Image.Image) -> OcrDetectionResult:
         w, h = img.size
-        results = self.yolo.predict(
+        predict_kwargs = dict(
             source=img.convert('RGB'),
             imgsz=self.imgsz,
             conf=self.conf_threshold,
+            iou=self.iou,
+            max_det=self.max_det,
+            agnostic_nms=self.agnostic_nms,
             device=self.device,
             verbose=False,
         )
+        if self.half:
+            predict_kwargs['half'] = True
+        results = self.yolo.predict(**predict_kwargs)
         detections: List[DetectionData] = []
         for result in results:
             names = result.names

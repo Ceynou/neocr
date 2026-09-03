@@ -18,7 +18,7 @@ from typing import Optional
 from loguru import logger
 from PIL import Image
 
-from ...pipeline.base import BaseUnifiedEngine
+from ...pipeline.base import BaseUnifiedEngine, Param, resolve_params
 from ...pipeline.data_types import (
     BoundingBox,
     EngineCapabilities,
@@ -50,6 +50,7 @@ class ChromeScreenAIEngine(BaseUnifiedEngine):
     threading_support = True
     requirements = ['protobuf']
     model_url = 'https://chrome-infra-packages.appspot.com/p/chromium/third_party/screen-ai'
+    SETTING_OVERRIDES = ['language', 'normalization_nfkc', 'normalization_cjk_spaces', 'normalization_strip_control', 'regex_filter']
     capabilities = EngineCapabilities(
         symbols=True,
         symbol_bounding_boxes=True,
@@ -64,8 +65,12 @@ class ChromeScreenAIEngine(BaseUnifiedEngine):
         detection_confidence=False,
         recognition_confidence=False,
     )
+    PARAMS = [
+        Param('light_mode', bool, default=False, help='Light mode (faster, less accurate)'),
+    ]
 
     def __init__(self, config: Optional[dict] = None, language: str = 'ja'):
+        params = resolve_params(self.__class__, config)
         if ctypes is None or MessageToDict is None:
             logger.warning('Dependencies not available, Chrome Screen AI will not work!')
             return
@@ -76,7 +81,6 @@ class ChromeScreenAIEngine(BaseUnifiedEngine):
             logger.warning('Dependencies not available, Chrome Screen AI will not work!')
             return
 
-        self.config = dict(config or {})
         self._visual_annotation = VisualAnnotation
 
         self.model_dir = Path.home() / '.config' / 'screen_ai' / 'resources'
@@ -124,7 +128,7 @@ class ChromeScreenAIEngine(BaseUnifiedEngine):
 
         self.screen_ai.SetFileContentFunctions(self.get_file_content_size, self.get_file_content)
         self.screen_ai.InitOCRUsingCallback()
-        self.screen_ai.SetOCRLightMode(False)
+        self.screen_ai.SetOCRLightMode(params['light_mode'])
         self.max_pixel_size = self.screen_ai.GetMaxImageDimension()
 
         self.available = True

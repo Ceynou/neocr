@@ -10,7 +10,7 @@ from typing import Optional
 from loguru import logger
 from PIL import Image
 
-from ...pipeline.base import BaseUnifiedEngine
+from ...pipeline.base import BaseUnifiedEngine, Param, resolve_params
 from ...pipeline.data_types import (
     BoundingBox,
     EngineCapabilities,
@@ -45,21 +45,28 @@ class OcrSpaceEngine(BaseUnifiedEngine):
         detection_confidence=False,
         recognition_confidence=False,
     )
+    SETTING_OVERRIDES = ['language']
+    PARAMS = [
+        Param('api_key', str, default=None, help='OCRSpace API key'),
+        Param('file_size_limit', int, default=1000000, min=1, help='Max image file size in bytes'),
+        Param('engine_version', int, default=2, min=1, max=2, help='OCR engine version'),
+    ]
 
     def __init__(self, config: Optional[dict] = None, language: str = 'ja'):
+        params = resolve_params(self.__class__, config)
         try:
             import curl_cffi
         except ImportError:
             logger.warning('curl_cffi not available, OCRSpace will not work!')
             return
 
-        self.config = dict(config or {})
-        if not self.config.get('api_key'):
+        if not params['api_key']:
             logger.warning('No API key provided, OCRSpace will not work!')
             return
 
-        self.file_size_limit = int(self.config.get('file_size_limit', 1000000))
-        self.engine_version = int(self.config.get('engine_version', 2))
+        self.api_key = params['api_key']
+        self.file_size_limit = params['file_size_limit']
+        self.engine_version = params['engine_version']
         self.language = language
         self._curl_cffi = curl_cffi
 
@@ -130,7 +137,7 @@ class OcrSpaceEngine(BaseUnifiedEngine):
                     'https://api.ocr.space/parse/image',
                     files={f'file.{img_format}': buffer},
                     data={
-                        'apikey': self.config['api_key'],
+                        'apikey': self.api_key,
                         'language': self.language_to_model_language(self.language),
                         'OCREngine': str(self.engine_version),
                         'isOverlayRequired': 'true',

@@ -9,6 +9,12 @@ of lines in proper Japanese reading order.
 Vendored parser and reading order from
 https://github.com/ndl-lab/ndlocr-lite (see _vendor/ndlocr_lite/LICENCE).
 Requires extra deps: lxml, networkx, tqdm, pyyaml, onnxruntime.
+
+Config passthrough: this engine declares no parameters of its own
+(PARAMS = []); the config dict is forwarded as-is to the NdlDeimDetector
+and NdlParseqRecognizer sub-engines, whose PARAMS schemas (see
+engines/detectors/ndl_deim.py and engines/recognizers/ndl_parseq.py)
+describe the accepted keys.
 """
 
 import xml.etree.ElementTree as ET
@@ -43,6 +49,7 @@ class NdlOcrLiteEngine(BaseUnifiedEngine):
     threading_support = True
     requirements = ['onnxruntime', 'pyyaml', 'lxml', 'networkx', 'tqdm']
     model_url = 'https://github.com/ndl-lab/ndlocr-lite'
+    SETTING_OVERRIDES = ['language', 'reorder_text']
     capabilities = EngineCapabilities(
         symbols=False,
         symbol_bounding_boxes=False,
@@ -57,6 +64,7 @@ class NdlOcrLiteEngine(BaseUnifiedEngine):
         detection_confidence=True,
         recognition_confidence=False,
     )
+    PARAMS = []
 
     def __init__(self, config: Optional[dict] = None):
         config = dict(config or {})

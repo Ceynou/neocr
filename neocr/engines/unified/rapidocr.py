@@ -10,7 +10,7 @@ from typing import Optional
 
 from loguru import logger
 
-from ...pipeline.base import BaseUnifiedEngine
+from ...pipeline.base import BaseUnifiedEngine, Param, resolve_params
 from ...pipeline.data_types import (
     EngineCapabilities,
     ImageProperties,
@@ -46,8 +46,16 @@ class RapidOCREngine(BaseUnifiedEngine):
     )
     requirements = ['rapidocr', 'onnxruntime']
     model_url = None
+    SETTING_OVERRIDES = ['language']
+    PARAMS = [
+        Param('high_accuracy_detection', bool, default=False, help='Use the high-accuracy (server) detection model'),
+        Param('high_accuracy_recognition', bool, default=True, help='Use the high-accuracy (server) recognition model'),
+        Param('det_thresh', float, default=0.5, min=0.0, max=1.0, help='Detection score threshold'),
+        Param('device', str, default='cpu', help='cpu/cuda'),
+    ]
 
     def __init__(self, config: Optional[dict] = None, language: str = 'ja'):
+        params = resolve_params(self.__class__, config)
         logger.info('Loading dependencies for RapidOCR')
         try:
             from rapidocr import RapidOCR as ROCR
@@ -59,19 +67,18 @@ class RapidOCREngine(BaseUnifiedEngine):
         self._LangRec = LangRec
 
         logger.info('Loading RapidOCR model')
-        self.config = dict(config or {})
-        high_accuracy_detection = self.config.get('high_accuracy_detection', False)
-        high_accuracy_recognition = self.config.get('high_accuracy_recognition', True)
         lang_rec = self.language_to_model_language(language)
         self.model = ROCR(params={
             'Det.engine_type': EngineType.ONNXRUNTIME,
             'Det.lang_type': LangDet.CH,
-            'Det.model_type': ModelType.SERVER if high_accuracy_detection else ModelType.MOBILE,
+            'Det.model_type': ModelType.SERVER if params['high_accuracy_detection'] else ModelType.MOBILE,
             'Det.ocr_version': OCRVersion.PPOCRV5,
+            'Det.box_thresh': params['det_thresh'],
             'Rec.engine_type': EngineType.ONNXRUNTIME,
             'Rec.lang_type': lang_rec,
-            'Rec.model_type': ModelType.SERVER if high_accuracy_recognition else ModelType.MOBILE,
+            'Rec.model_type': ModelType.SERVER if params['high_accuracy_recognition'] else ModelType.MOBILE,
             'Rec.ocr_version': OCRVersion.PPOCRV5,
+            'EngineConfig.onnxruntime.use_cuda': params['device'] == 'cuda',
             'Global.log_level': 'error'
         })
         self.available = True

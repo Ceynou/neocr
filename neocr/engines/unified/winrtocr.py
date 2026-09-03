@@ -13,7 +13,7 @@ from typing import Optional
 from loguru import logger
 from PIL import Image
 
-from ...pipeline.base import BaseUnifiedEngine
+from ...pipeline.base import BaseUnifiedEngine, Param, resolve_params
 from ...pipeline.data_types import (
     BoundingBox,
     EngineCapabilities,
@@ -50,10 +50,13 @@ class WinRTOCREngine(BaseUnifiedEngine):
         recognition_confidence=False,
     )
     requirements = ['winocrfix', 'curl_cffi']
+    SETTING_OVERRIDES = ['language']
+    PARAMS = [
+        Param('url', str, default=None, help='URL for WinRT OCR service (ignored on Windows)'),
+    ]
 
     def __init__(self, config: Optional[dict] = None, language: str = 'ja'):
-        config = dict(config or {})
-        self.config = config
+        params = resolve_params(self.__class__, config)
         self.language = language
 
         if sys.platform == 'win32':
@@ -67,7 +70,7 @@ class WinRTOCREngine(BaseUnifiedEngine):
                 return
             self._winocr = winocrfix
         else:
-            url = config.get('url')
+            url = params['url']
             if not url:
                 logger.warning('Error reading URL from config, WinRT OCR will not work!')
                 return

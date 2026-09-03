@@ -10,7 +10,8 @@ contributors.
 
 import platform
 import sys
-from typing import List, Optional
+from dataclasses import dataclass, field
+from typing import Any, List, Optional
 
 from loguru import logger
 
@@ -24,6 +25,92 @@ from .data_types import (
     OcrTextResult,
     RecognitionData,
 )
+
+
+@dataclass
+class Choice:
+    """Allowed values for a string parameter."""
+    values: List[str]
+
+
+@dataclass
+class Param:
+    """One tunable engine parameter (docs/specs/model-parameters.md)."""
+    name: str
+    type: type = str          # str / int / float / bool
+    default: Any = None
+    choices: Optional[Choice] = None
+    min: Optional[float] = None
+    max: Optional[float] = None
+    help: str = ''
+
+    def coerce(self, value):
+        if value is None:
+            return self.default
+        try:
+            if self.type is bool:
+                if isinstance(value, str):
+                    return value.strip().lower() in ('true', '1', 'yes', 'on')
+                return bool(value)
+            if self.type is int:
+                return int(value)
+            if self.type is float:
+                return float(value)
+            return str(value)
+        except (TypeError, ValueError):
+            logger.warning(f'Invalid value {value!r} for parameter {self.name}, using default {self.default!r}')
+            return self.default
+
+    def clamp(self, value):
+        if self.min is not None and value is not None and value < self.min:
+            logger.warning(f'Parameter {self.name}={value} below minimum {self.min}, clamping')
+            value = self.min
+        if self.max is not None and value is not None and value > self.max:
+            logger.warning(f'Parameter {self.name}={value} above maximum {self.max}, clamping')
+            value = self.max
+        return value
+
+    def validate(self, value):
+        value = self.coerce(value)
+        if self.choices is not None and value is not None and value not in self.choices.values:
+            logger.warning(f'Invalid choice {value!r} for parameter {self.name}, using default {self.default!r}')
+            return self.default
+        return self.clamp(value)
+
+    def describe(self) -> str:
+        text = f'{self.name} ({self.type.__name__}) = {self.default!r}'
+        if self.choices:
+            text += f'  choices: {", ".join(self.choices.values)}'
+        elif self.min is not None or self.max is not None:
+            text += f'  range: {self.min if self.min is not None else "-inf"}..{self.max if self.max is not None else "inf"}'
+        if self.help:
+            text += f'  - {self.help}'
+        return text
+
+
+def params_schema(engine_class) -> List[Param]:
+    """Return the declared PARAMS of an engine class (empty when none)."""
+    schema = getattr(engine_class, 'PARAMS', None) or []
+    if not schema:
+        logger.debug(f'{getattr(engine_class, "name", engine_class)} declares no PARAMS schema')
+    return list(schema)
+
+
+def resolve_params(engine_class, config: Optional[dict] = None) -> dict:
+    """
+    Validate a config dict against an engine's PARAMS schema
+    (docs/specs/model-parameters.md §1): unknown keys warn, types coerce,
+    ranges clamp, choices validate. Returns name -> effective value.
+    """
+    config = dict(config or {})
+    schema = params_schema(engine_class)
+    result = {}
+    for param in schema:
+        result[param.name] = param.validate(config.get(param.name, param.default))
+    for key in config:
+        if key not in result:
+            logger.warning(f'Unknown parameter "{key}" for {getattr(engine_class, "name", engine_class)} (known: {", ".join(result.keys())})')
+    return result
 
 # Method names used for duck-typing contracts
 DETECTOR_METHOD = 'detect_bboxes'

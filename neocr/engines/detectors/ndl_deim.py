@@ -16,8 +16,8 @@ import numpy as np
 from loguru import logger
 from PIL import Image
 
-from ...engines.models import ModelFamily, ModelSpec, log_model_resolved, onnx_providers, resolve_with_legacy_dir
-from ...pipeline.base import BaseDetector
+from ...engines.models import ModelFamily, ModelSpec, log_model_resolved, resolve_with_legacy_dir
+from ...pipeline.base import BaseDetector, Param, resolve_params
 from ...pipeline.data_types import DetectionData, EngineCapabilities, ImageProperties, OcrDetectionResult
 from ...pipeline.utils import input_to_pil_image, rectangle_to_bounding_box
 
@@ -29,6 +29,8 @@ NDL_DEIM_FAMILY = ModelFamily(
         ModelSpec(
             filename='deim-s-1024x1024.onnx',
             url=f'{_NDL_GITHUB}/deim-s-1024x1024.onnx',
+            backend='onnx',
+            precision='fp32',
         ),
     ],
 )
@@ -68,6 +70,7 @@ class NdlDeimDetector(BaseDetector):
     threading_support = True
     requirements = ['onnxruntime', 'pyyaml']
     model_url = 'https://github.com/ndl-lab/ndlocr-lite'
+    detection_granularity = 'line'
     capabilities = EngineCapabilities(
         symbols=False,
         symbol_bounding_boxes=False,
@@ -82,26 +85,36 @@ class NdlDeimDetector(BaseDetector):
         detection_confidence=True,
         recognition_confidence=False,
     )
+    PARAMS = [
+        Param('det_conf_threshold', float, default=0.25, min=0.0, max=1.0, help='Detection confidence threshold'),
+        Param('det_score_threshold', float, default=0.2, min=0.0, max=1.0, help='Score threshold (pre-NMS)'),
+        Param('det_iou_threshold', float, default=0.2, min=0.0, max=1.0, help='IoU threshold for post-filter dedup'),
+        Param('device', str, default='cpu', help='cpu/cuda/auto'),
+        Param('model_path', str, default=None, help='Explicit local model path override'),
+    ]
 
     def __init__(self, config: Optional[dict] = None):
-        config = config or {}
+        params = resolve_params(self.__class__, config)
         try:
             import onnxruntime as ort
         except ImportError:
             logger.warning('onnxruntime not available, NDLOCR DEIM will not work!')
             return
 
-        model_path = resolve_with_legacy_dir(NDL_DEIM_FAMILY, self.name, config, legacy_dir=NDL_LEGACY_DIR)
+        model_path = resolve_with_legacy_dir(NDL_DEIM_FAMILY, self.name, params, legacy_dir=NDL_LEGACY_DIR)
         log_model_resolved(self.readable_name, 'deim-s-1024x1024', model_path)
 
         opts = ort.SessionOptions()
         opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-        self.session = ort.InferenceSession(str(model_path), sess_options=opts, providers=onnx_providers(config))
+        providers = ['CPUExecutionProvider']
+        if params['device'] in ('cuda', 'auto', 'gpu'):
+            providers = ['CUDAExecutionProvider', 'CPUExecutionProvider']
+        self.session = ort.InferenceSession(str(model_path), sess_options=opts, providers=providers)
         self.input_height, self.input_width = self.session.get_inputs()[0].shape[2:]
 
-        self.conf_threshold = float(config.get('det_conf_threshold', 0.25))
-        self.score_threshold = float(config.get('det_score_threshold', 0.2))
-        self.iou_threshold = float(config.get('det_iou_threshold', 0.2))
+        self.conf_threshold = params['det_conf_threshold']
+        self.score_threshold = params['det_score_threshold']
+        self.iou_threshold = params['det_iou_threshold']
 
         self.available = True
         self.log_capabilities()
@@ -166,13 +179,38 @@ class NdlDeimDetector(BaseDetector):
         boxes[:, [1, 3]] = np.clip(boxes[:, [1, 3]], 0, self._image_height)
 
         detections: List[DetectionData] = []
+        boxes_f = []
         for box, score, label, char_count in zip(boxes, kept_scores, kept_classes, char_counts):
             class_index = int(label) - 1
             if class_index < 0 or class_index not in NDL_CLASSES:
                 continue
+            if score < self.score_threshold:
+                continue
             x1, y1, x2, y2 = box
             if x2 <= x1 or y2 <= y1:
                 continue
+            boxes_f.append((float(x1), float(y1), float(x2), float(y2), float(score), class_index, int(char_count)))
+
+        # IoU-based dedup (the exported NMS is generous; honor det_iou_threshold)
+        kept = []
+        boxes_f.sort(key=lambda b: b[4], reverse=True)
+        for b in boxes_f:
+            duplicate = False
+            for k in kept:
+                ix1, iy1 = max(b[0], k[0]), max(b[1], k[1])
+                ix2, iy2 = min(b[2], k[2]), min(b[3], k[3])
+                if ix2 <= ix1 or iy2 <= iy1:
+                    continue
+                inter = (ix2 - ix1) * (iy2 - iy1)
+                area_b = (b[2] - b[0]) * (b[3] - b[1])
+                area_k = (k[2] - k[0]) * (k[3] - k[1])
+                if inter / min(area_b, area_k) > self.iou_threshold:
+                    duplicate = True
+                    break
+            if not duplicate:
+                kept.append(b)
+
+        for x1, y1, x2, y2, score, class_index, char_count in kept:
             detections.append(DetectionData(
                 bounding_box=rectangle_to_bounding_box(x1, y1, x2, y2, w_orig, h_orig),
                 polygon=[[float(x1), float(y1)], [float(x2), float(y1)], [float(x2), float(y2)], [float(x1), float(y2)]],

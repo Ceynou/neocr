@@ -13,8 +13,8 @@ import numpy as np
 from loguru import logger
 from PIL import Image
 
-from ...engines.models import ModelFamily, ModelSpec, log_model_resolved, onnx_providers, resolve_family
-from ...pipeline.base import BaseDetector
+from ...engines.models import ModelFamily, ModelSpec, log_model_resolved, resolve_family
+from ...pipeline.base import BaseDetector, Choice, Param, resolve_params
 from ...pipeline.data_types import DetectionData, EngineCapabilities, ImageProperties, OcrDetectionResult
 from ...pipeline.utils import input_to_pil_image, rectangle_to_bounding_box
 
@@ -25,11 +25,15 @@ MEIKI_DETECT_FAMILY = ModelFamily(
             filename='meiki.text.detect.v0.1.960x544.onnx',
             repo_id='rtr46/meiki.text.detect.v0',
             variant='960x544',
+            backend='onnx',
+            precision='fp32',
         ),
         ModelSpec(
             filename='meiki.text.detect.v0.1.320x192.onnx',
             repo_id='rtr46/meiki.text.detect.v0',
             variant='320x192',
+            backend='onnx',
+            precision='fp32',
         ),
     ],
 )
@@ -50,6 +54,7 @@ class MeikiDetector(BaseDetector):
     threading_support = True
     requirements = ['onnxruntime']
     model_url = 'https://huggingface.co/rtr46/meiki.text.detect.v0'
+    detection_granularity = 'line'
     capabilities = EngineCapabilities(
         symbols=False,
         symbol_bounding_boxes=False,
@@ -64,32 +69,38 @@ class MeikiDetector(BaseDetector):
         detection_confidence=True,
         recognition_confidence=False,
     )
+    PARAMS = [
+        Param('variant', choices=Choice(['960x544', '320x192']), default='960x544', help='Model resolution variant'),
+        Param('det_threshold', float, default=0.5, min=0.0, max=1.0, help='Detection confidence threshold'),
+        Param('device', str, default='cpu', help='cpu/cuda/auto'),
+        Param('model_path', str, default=None, help='Explicit local model path override'),
+    ]
 
     def __init__(self, config: Optional[dict] = None):
-        config = config or {}
+        params = resolve_params(self.__class__, config)
         try:
             import onnxruntime as ort
         except ImportError:
             logger.warning('onnxruntime not available, meiki.text.detect will not work!')
             return
 
-        variant = config.get('variant', '960x544')
-        if variant not in _INPUT_SIZES:
-            logger.warning(f'Unknown meiki detector variant {variant}, falling back to 960x544')
-            variant = '960x544'
+        variant = params['variant']
         self.variant = variant
         self.input_width, self.input_height = _INPUT_SIZES[variant]
 
-        model_path = resolve_family(MEIKI_DETECT_FAMILY, self.name, config)
+        model_path = resolve_family(MEIKI_DETECT_FAMILY, self.name, params)
         log_model_resolved(self.readable_name, variant, model_path)
 
         opts = ort.SessionOptions()
         opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         opts.add_session_config_entry('session.intra_op.allow_spinning', '0')
         opts.add_session_config_entry('session.inter_op.allow_spinning', '0')
-        self.session = ort.InferenceSession(str(model_path), sess_options=opts, providers=onnx_providers(config))
+        providers = ['CPUExecutionProvider']
+        if params['device'] in ('cuda', 'auto', 'gpu'):
+            providers = ['CUDAExecutionProvider', 'CPUExecutionProvider']
+        self.session = ort.InferenceSession(str(model_path), sess_options=opts, providers=providers)
 
-        self.det_threshold = float(config.get('det_threshold', 0.5))
+        self.det_threshold = params['det_threshold']
         self.available = True
         self.log_capabilities()
         logger.info(f'{self.readable_name} ready ({self.session.get_providers()[0]})')

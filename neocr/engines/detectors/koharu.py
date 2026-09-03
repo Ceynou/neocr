@@ -18,14 +18,15 @@ from loguru import logger
 from PIL import Image
 
 from ...engines.models import ModelFamily, ModelSpec, log_model_resolved, resolve_family
-from ...pipeline.base import BaseDetector
+from ...pipeline.base import BaseDetector, Param, resolve_params
 from ...pipeline.data_types import DetectionData, EngineCapabilities, ImageProperties, OcrDetectionResult
 from ...pipeline.utils import input_to_pil_image, rectangle_to_bounding_box
 
 KOHARU_FAMILY = ModelFamily(
     name='koharu',
     specs=[
-        ModelSpec(filename='model.safetensors', repo_id='mayocream/koharu-layout-rfdetr-seg-2xl-1152'),
+        ModelSpec(filename='model.safetensors', repo_id='mayocream/koharu-layout-rfdetr-seg-2xl-1152',
+                  backend='torch', precision='fp32'),
     ],
 )
 
@@ -44,6 +45,7 @@ class KoharuDetector(BaseDetector):
     requirements = ['rfdetr', 'safetensors', 'torch']
     model_url = 'https://huggingface.co/mayocream/koharu-layout-rfdetr-seg-2xl-1152'
     platforms = ['Linux', 'Windows']
+    detection_granularity = 'region'
     capabilities = EngineCapabilities(
         symbols=False,
         symbol_bounding_boxes=False,
@@ -59,8 +61,19 @@ class KoharuDetector(BaseDetector):
         recognition_confidence=False,
     )
 
+    PARAMS = [
+        Param('threshold_text', float, default=0.25, min=0.0, max=1.0, help='Confidence threshold for text'),
+        Param('threshold_onomatopoeia', float, default=0.2, min=0.0, max=1.0, help='Confidence threshold for onomatopoeia'),
+        Param('threshold_bubble', float, default=0.5, min=0.0, max=1.0, help='Confidence threshold for bubbles'),
+        Param('threshold_panel', float, default=0.5, min=0.0, max=1.0, help='Confidence threshold for panels'),
+        Param('resolution', int, default=1152, min=256, max=2048, help='Inference resolution'),
+        Param('num_select', int, default=160, min=1, help='Max selected detections'),
+        Param('text_classes', str, default='text,onomatopoeia', help='Comma-separated classes treated as text regions'),
+        Param('model_path', str, default=None, help='Explicit local model path override'),
+    ]
+
     def __init__(self, config: Optional[dict] = None):
-        config = config or {}
+        params = resolve_params(self.__class__, config)
         try:
             import warnings
             from rfdetr import RFDETRSeg2XLarge
@@ -70,7 +83,7 @@ class KoharuDetector(BaseDetector):
             logger.warning(f'Dependencies not available ({e}), KoharuLayout will not work!')
             return
 
-        model_path = resolve_family(KOHARU_FAMILY, self.name, config)
+        model_path = resolve_family(KOHARU_FAMILY, self.name, params)
         log_model_resolved(self.readable_name, 'rfdetr-seg-2xl-1152', model_path)
 
         logger.info('Loading KoharuLayout model')
@@ -78,8 +91,8 @@ class KoharuDetector(BaseDetector):
             warnings.simplefilter('ignore', PretrainWeightsCompatibilityWarning)
             self.model = RFDETRSeg2XLarge(
                 pretrain_weights=None,
-                resolution=int(config.get('resolution', 1152)),
-                num_select=int(config.get('num_select', 160)),
+                resolution=int(params['resolution']),
+                num_select=int(params['num_select']),
                 num_classes=len(CLASS_NAMES),
             )
         try:
@@ -89,9 +102,13 @@ class KoharuDetector(BaseDetector):
             return
         self.model.model.class_names = CLASS_NAMES.copy()
 
-        thresholds = {**RECOMMENDED_THRESHOLDS, **(config.get('thresholds') or {})}
-        self.thresholds = thresholds
-        self.text_classes = set(config.get('text_classes', ['text', 'onomatopoeia']))
+        self.thresholds = {
+            'text': params['threshold_text'],
+            'onomatopoeia': params['threshold_onomatopoeia'],
+            'bubble': params['threshold_bubble'],
+            'panel': params['threshold_panel'],
+        }
+        self.text_classes = {c.strip() for c in params['text_classes'].split(',') if c.strip()}
 
         self.available = True
         self.log_capabilities()

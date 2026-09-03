@@ -60,7 +60,7 @@ class TextDetector:
     lang_list = ['eng', 'ja', 'unknown']
     langcls2idx = {'eng': 0, 'ja': 1, 'unknown': 2}
 
-    def __init__(self, model_path, input_size=1024, device='cpu', half=False, nms_thresh=0.35, conf_thresh=0.4, mask_thresh=0.3, act='leaky'):
+    def __init__(self, model_path, input_size=1024, device='cpu', half=False, nms_thresh=0.35, conf_thresh=0.4, mask_thresh=0.3, act='leaky', box_thresh=0.6):
         super(TextDetector, self).__init__()
         cuda = device == 'cuda'
 
@@ -78,6 +78,7 @@ class TextDetector:
         self.half = half
         self.conf_thresh = conf_thresh
         self.nms_thresh = nms_thresh
+        self.box_thresh = box_thresh
         self.seg_rep = SegDetectorRepresenter(thresh=0.3)
 
     @torch.no_grad()
@@ -98,8 +99,7 @@ class TextDetector:
         mask = postprocess_mask(mask)
 
         lines, scores = self.seg_rep(self.input_size, lines_map)
-        box_thresh = 0.6
-        idx = np.where(scores[0] > box_thresh)
+        idx = np.where(scores[0] > self.box_thresh)
         lines, scores = lines[0][idx], scores[0][idx]
 
         # map output to input img

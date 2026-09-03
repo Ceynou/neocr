@@ -1,5 +1,6 @@
 """
-Azure Document Intelligence — cloud OCR via the prebuilt-read model.
+Azure Document Intelligence — cloud OCR via the prebuilt-read model
+(configurable through the `model` parameter).
 
 Requires an [azure] config section with endpoint and api_key. Language
 detection is automatic.
@@ -11,7 +12,7 @@ from typing import Optional
 from loguru import logger
 from PIL import Image
 
-from ...pipeline.base import BaseUnifiedEngine
+from ...pipeline.base import BaseUnifiedEngine, Param, resolve_params
 from ...pipeline.data_types import (
     EngineCapabilities,
     ImageProperties,
@@ -47,8 +48,15 @@ class AzureDocumentIntelligenceEngine(BaseUnifiedEngine):
     )
     requirements = ['azure-ai-documentintelligence']
     model_url = None
+    SETTING_OVERRIDES = ['language']
+    PARAMS = [
+        Param('api_key', str, default=None, help='Azure Document Intelligence API key'),
+        Param('endpoint', str, default=None, help='Azure Document Intelligence endpoint URL'),
+        Param('model', str, default='prebuilt-read', help='Azure model id'),
+    ]
 
     def __init__(self, config: Optional[dict] = None, language: str = 'ja'):
+        params = resolve_params(self.__class__, config)
         logger.info('Loading dependencies for Azure Document Intelligence')
         try:
             from azure.ai.documentintelligence import DocumentIntelligenceClient
@@ -60,10 +68,10 @@ class AzureDocumentIntelligenceEngine(BaseUnifiedEngine):
 
         self._ServiceRequestError = ServiceRequestError
 
-        self.config = dict(config or {})
         logger.info('Parsing Azure credentials')
         try:
-            self.client = DocumentIntelligenceClient(endpoint=self.config['endpoint'], credential=AzureKeyCredential(self.config['api_key']))
+            self.client = DocumentIntelligenceClient(endpoint=params['endpoint'], credential=AzureKeyCredential(params['api_key']))
+            self.model_id = params['model']
             self.available = True
             self.log_capabilities()
             logger.info('Azure Document Intelligence ready')
@@ -169,7 +177,7 @@ class AzureDocumentIntelligenceEngine(BaseUnifiedEngine):
         img_processed, img_width, img_height = self._preprocess(img)
 
         try:
-            poller = self.client.begin_analyze_document('prebuilt-read', body=io.BytesIO(img_processed))
+            poller = self.client.begin_analyze_document(self.model_id, body=io.BytesIO(img_processed))
             read_result = poller.result()
         except self._ServiceRequestError:
             raise RuntimeError('Connection error!')

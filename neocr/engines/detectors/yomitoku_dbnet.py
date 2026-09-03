@@ -18,14 +18,15 @@ from loguru import logger
 from PIL import Image
 
 from ...engines.models import ModelFamily, ModelSpec, device_preference, log_model_resolved
-from ...pipeline.base import BaseDetector
+from ...pipeline.base import BaseDetector, Param, resolve_params
 from ...pipeline.data_types import DetectionData, EngineCapabilities, ImageProperties, OcrDetectionResult
 from ...pipeline.utils import input_to_pil_image, quad_to_bounding_box
 
 YOMITOKU_DBNET_FAMILY = ModelFamily(
     name='yomitoku_dbnet',
     specs=[
-        ModelSpec(filename='model.safetensors', repo_id='KotaroKinoshita/yomitoku-text-detector-dbnet-open-beta'),
+        ModelSpec(filename='model.safetensors', repo_id='KotaroKinoshita/yomitoku-text-detector-dbnet-open-beta',
+                  backend='torch', precision='fp32'),
     ],
 )
 
@@ -42,6 +43,7 @@ class YomitokuDbnetDetector(BaseDetector):
     threading_support = True
     requirements = ['torch', 'torchvision', 'opencv-python-headless', 'pyclipper', 'shapely']
     model_url = 'https://huggingface.co/KotaroKinoshita/yomitoku-text-detector-dbnet-open-beta'
+    detection_granularity = 'line'
     capabilities = EngineCapabilities(
         symbols=False,
         symbol_bounding_boxes=False,
@@ -57,8 +59,23 @@ class YomitokuDbnetDetector(BaseDetector):
         recognition_confidence=False,
     )
 
+    PARAMS = [
+        Param('repo_id', str, default=None, help='HuggingFace repository override'),
+        Param('thresh', float, default=0.2, min=0.0, max=1.0, help='Binarization threshold'),
+        Param('box_thresh', float, default=0.5, min=0.0, max=1.0, help='Box score threshold'),
+        Param('unclip_ratio', float, default=7.0, min=0.1, max=32.0, help='Box expansion ratio'),
+        Param('max_candidates', int, default=1500, min=1, help='Max candidate boxes'),
+        Param('min_size', int, default=2, min=1, help='Minimum box size in pixels'),
+        Param('shortest_size', int, default=1280, min=128, max=4096, help='Resize shortest edge to'),
+        Param('limit_size', int, default=1600, min=128, max=8192, help='Max resized edge'),
+        Param('force_cpu', bool, default=False, help='Force CPU inference'),
+        Param('device', str, default='auto', help='cpu/cuda/mps/auto'),
+        Param('model_path', str, default=None, help='Explicit local model path override'),
+    ]
+
     def __init__(self, config: Optional[dict] = None):
-        config = config or {}
+        params = resolve_params(self.__class__, config)
+        config = params
         try:
             import torch
             from ...engines._vendor.yomitoku.models.dbnet_plus import DBNet
@@ -67,12 +84,12 @@ class YomitokuDbnetDetector(BaseDetector):
             logger.warning(f'Dependencies not available ({e}), YomiToku DBNet will not work!')
             return
 
-        repo_id = config.get('repo_id', YOMITOKU_DBNET_FAMILY.default().repo_id)
-        self.device = device_preference(config)
+        repo_id = config.get('repo_id') or YOMITOKU_DBNET_FAMILY.default().repo_id
+        self.device = device_preference({'force_cpu': params['force_cpu'], 'device': params['device']})
         logger.info(f'Loading YomiToku DBNet model, using device {self.device}')
         cfg = SimpleNamespace(
-            backbone={**{'name': 'resnet50', 'dilation': True}, **config.get('backbone', {})},
-            decoder={**{'in_channels': [256, 512, 1024, 2048], 'hidden_dim': 256, 'adaptive': True, 'serial': True, 'smooth': False, 'k': 50}, **config.get('decoder', {})},
+            backbone={'name': 'resnet50', 'dilation': True},
+            decoder={'in_channels': [256, 512, 1024, 2048], 'hidden_dim': 256, 'adaptive': True, 'serial': True, 'smooth': False, 'k': 50},
             data={'shortest_size': 1280, 'limit_size': 1600},
             post_process={'min_size': 2, 'thresh': 0.2, 'box_thresh': 0.5, 'max_candidates': 1500, 'unclip_ratio': 7.0},
         )
@@ -89,16 +106,15 @@ class YomitokuDbnetDetector(BaseDetector):
         self.model.to(self.device)
         self._torch = torch
 
-        post = cfg.post_process
         self.post_processor = DBnetPostProcessor(
-            thresh=config.get('thresh', post['thresh']),
-            box_thresh=config.get('box_thresh', post['box_thresh']),
-            max_candidates=post['max_candidates'],
-            unclip_ratio=config.get('unclip_ratio', post['unclip_ratio']),
-            min_size=post['min_size'],
+            thresh=params['thresh'],
+            box_thresh=params['box_thresh'],
+            max_candidates=params['max_candidates'],
+            unclip_ratio=params['unclip_ratio'],
+            min_size=params['min_size'],
         )
-        self.shortest_size = int(config.get('shortest_size', cfg.data['shortest_size']))
-        self.limit_size = int(config.get('limit_size', cfg.data['limit_size']))
+        self.shortest_size = params['shortest_size']
+        self.limit_size = params['limit_size']
 
         self.available = True
         self.log_capabilities()

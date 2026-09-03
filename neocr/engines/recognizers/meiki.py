@@ -17,8 +17,8 @@ import numpy as np
 from loguru import logger
 from PIL import Image
 
-from ...engines.models import ModelFamily, ModelSpec, log_model_resolved, onnx_providers, resolve_family
-from ...pipeline.base import BaseRecognizer
+from ...engines.models import ModelFamily, ModelSpec, log_model_resolved, resolve_family
+from ...pipeline.base import BaseRecognizer, Param, resolve_params
 from ...pipeline.data_types import (
     BoundingBox,
     DetectionData,
@@ -35,11 +35,15 @@ MEIKI_REC_FAMILY = ModelFamily(
             filename='meiki.text.rec.v0.960x32.onnx',
             repo_id='rtr46/meiki.txt.recognition.v0',
             variant='horizontal',
+            backend='onnx',
+            precision='fp32',
         ),
         ModelSpec(
             filename='meiki.text.rec.v0.vertical.32x480.onnx',
             repo_id='rtr46/meiki.txt.recognition.v0',
             variant='vertical',
+            backend='onnx',
+            precision='fp32',
         ),
     ],
 )
@@ -79,6 +83,7 @@ class MeikiRecognizer(BaseRecognizer):
     threading_support = True
     requirements = ['onnxruntime']
     model_url = 'https://huggingface.co/rtr46/meiki.txt.recognition.v0'
+    SETTING_OVERRIDES = ['language']
     capabilities = EngineCapabilities(
         symbols=True,
         symbol_bounding_boxes=True,
@@ -94,8 +99,16 @@ class MeikiRecognizer(BaseRecognizer):
         recognition_confidence=True,
     )
 
-    def __init__(self, config: Optional[dict] = None):
-        config = config or {}
+    PARAMS = [
+        Param('rec_threshold', float, default=0.1, min=0.0, max=1.0, help='Character confidence threshold'),
+        Param('punct_conf_factor', float, default=0.2, min=0.0, max=1.0, help='Punctuation confidence factor (lower lets overlapping text win)'),
+        Param('max_batch_size', int, default=8, min=1, help='Recognition batch size'),
+        Param('device', str, default='cpu', help='cpu/cuda/auto'),
+        Param('model_path', str, default=None, help='Explicit local model path override'),
+    ]
+
+    def __init__(self, config: Optional[dict] = None, language: str = 'ja'):
+        params = resolve_params(self.__class__, config)
         try:
             import onnxruntime as ort
         except ImportError:
@@ -106,17 +119,17 @@ class MeikiRecognizer(BaseRecognizer):
         opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         opts.add_session_config_entry('session.intra_op.allow_spinning', '0')
         opts.add_session_config_entry('session.inter_op.allow_spinning', '0')
-        providers = onnx_providers(config)
+        providers = ['CPUExecutionProvider'] if params['device'] in ('cpu',) else ['CUDAExecutionProvider', 'CPUExecutionProvider']
 
-        h_path = resolve_family(MEIKI_REC_FAMILY, self.name, {**config, 'variant': 'horizontal'})
-        v_path = resolve_family(MEIKI_REC_FAMILY, self.name, {**config, 'variant': 'vertical'})
+        h_path = resolve_family(MEIKI_REC_FAMILY, self.name, {**params, 'variant': 'horizontal'})
+        v_path = resolve_family(MEIKI_REC_FAMILY, self.name, {**params, 'variant': 'vertical'})
         log_model_resolved(self.readable_name, 'horizontal + vertical', h_path)
         self.rec_session = ort.InferenceSession(str(h_path), sess_options=opts, providers=providers)
         self.vrec_session = ort.InferenceSession(str(v_path), sess_options=opts, providers=providers)
 
-        self.max_batch_size = int(config.get('max_batch_size', 8))
-        self.rec_threshold = float(config.get('rec_threshold', 0.1))
-        self.punct_conf_factor = float(config.get('punct_conf_factor', 0.2))
+        self.max_batch_size = params['max_batch_size']
+        self.rec_threshold = params['rec_threshold']
+        self.punct_conf_factor = params['punct_conf_factor']
         self.available = True
         self.log_capabilities()
         logger.info(f'{self.readable_name} ready ({self.rec_session.get_providers()[0]})')

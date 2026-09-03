@@ -10,7 +10,7 @@ from typing import Optional
 
 from loguru import logger
 
-from ...pipeline.base import BaseUnifiedEngine
+from ...pipeline.base import BaseUnifiedEngine, Param, resolve_params
 from ...pipeline.data_types import (
     BoundingBox,
     EngineCapabilities,
@@ -48,8 +48,13 @@ class GoogleVisionEngine(BaseUnifiedEngine):
     )
     requirements = ['google-cloud-vision', 'google-auth']
     model_url = None
+    SETTING_OVERRIDES = ['language', 'normalization_nfkc', 'normalization_cjk_spaces', 'normalization_strip_control', 'regex_filter']
+    PARAMS = [
+        Param('credentials_path', str, default=None, help='Service account credentials file (default: ~/.config/google_vision.json)'),
+    ]
 
     def __init__(self, config: Optional[dict] = None, language: str = 'ja'):
+        params = resolve_params(self.__class__, config)
         logger.info('Loading dependencies for Google Vision')
         try:
             from google.cloud import vision
@@ -63,7 +68,7 @@ class GoogleVisionEngine(BaseUnifiedEngine):
         self._ServiceUnavailable = ServiceUnavailable
 
         logger.info('Parsing Google credentials')
-        google_credentials_file = Path.home() / '.config' / 'google_vision.json'
+        google_credentials_file = Path(params['credentials_path']) if params['credentials_path'] else Path.home() / '.config' / 'google_vision.json'
         try:
             google_credentials = service_account.Credentials.from_service_account_file(google_credentials_file)
             self.client = vision.ImageAnnotatorClient(credentials=google_credentials)

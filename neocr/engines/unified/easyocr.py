@@ -10,7 +10,7 @@ from typing import Optional
 
 from loguru import logger
 
-from ...pipeline.base import BaseUnifiedEngine
+from ...pipeline.base import BaseUnifiedEngine, Param, resolve_params
 from ...pipeline.data_types import (
     EngineCapabilities,
     ImageProperties,
@@ -46,8 +46,14 @@ class EasyOCREngine(BaseUnifiedEngine):
     )
     requirements = ['easyocr']
     model_url = None
+    SETTING_OVERRIDES = ['language']
+    PARAMS = [
+        Param('gpu', bool, default=True, help='Use GPU acceleration'),
+        Param('detail', int, default=1, min=0, max=1, help='Output detail level (0=text only)'),
+    ]
 
     def __init__(self, config: Optional[dict] = None, language: str = 'ja'):
+        params = resolve_params(self.__class__, config)
         logger.info('Loading dependencies for EasyOCR')
         try:
             import easyocr
@@ -56,10 +62,8 @@ class EasyOCREngine(BaseUnifiedEngine):
             return
 
         logger.info('Loading EasyOCR model')
-        self.config = dict(config or {})
-        gpu = self.config.get('gpu', True)
         logging.getLogger('easyocr.easyocr').setLevel(logging.ERROR)
-        self.model = easyocr.Reader([language, 'en'], gpu=gpu, verbose=False)
+        self.model = easyocr.Reader([language, 'en'], gpu=params['gpu'], verbose=False)
         self.available = True
         self.log_capabilities()
         logger.info('EasyOCR ready')

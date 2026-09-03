@@ -47,6 +47,8 @@ class AppleLiveTextEngine(BaseUnifiedEngine):
         recognition_confidence=False,
     )
     requirements = ['pyobjc']
+    SETTING_OVERRIDES = ['language']
+    PARAMS = []
 
     def __init__(self, config: Optional[dict] = None, language: str = 'ja'):
         if sys.platform != 'darwin':

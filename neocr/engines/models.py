@@ -18,6 +18,9 @@ from loguru import logger
 
 DEFAULT_MODEL_CACHE = Path.home() / '.cache' / 'neocr' / 'models'
 
+# Default backend preference (docs/specs/model-backends.md §3)
+DEFAULT_BACKEND_PREFERENCE = ['onnx', 'torch', 'transformers', 'tflite']
+
 
 @dataclass
 class ModelSpec:
@@ -31,6 +34,10 @@ class ModelSpec:
     variant: str = ''
     # Size label for models shipped in multiple sizes
     size: str = ''
+    # Runtime backend: 'torch' | 'transformers' | 'onnx' | 'tflite'
+    backend: str = ''
+    # Precision label: 'fp32' | 'fp16' | 'int8' ('' when not applicable)
+    precision: str = ''
     # Optional revision/commit for HF repos
     revision: Optional[str] = None
 
@@ -38,6 +45,18 @@ class ModelSpec:
     def label(self) -> str:
         parts = [self.size, self.variant] if self.size and self.variant else [self.size or self.variant]
         return ' '.join(p for p in parts if p) or self.filename
+
+    def matches(self, backend: Optional[str] = None, precision: Optional[str] = None,
+                size: Optional[str] = None, variant: Optional[str] = None) -> bool:
+        if backend and self.backend and self.backend != backend:
+            return False
+        if precision and self.precision and self.precision != precision:
+            return False
+        if size and self.size != size:
+            return False
+        if variant and self.variant != variant:
+            return False
+        return True
 
 
 @dataclass
@@ -64,6 +83,25 @@ class ModelFamily:
             if spec.size == size:
                 return spec
         return None
+
+    def by_backend(self, backend: str, precision: Optional[str] = None,
+                   size: Optional[str] = None) -> Optional[ModelSpec]:
+        for spec in self.specs:
+            if spec.backend == backend and (precision is None or spec.precision == precision) \
+                    and (size is None or spec.size == size):
+                return spec
+        return None
+
+    def backends(self) -> List[str]:
+        seen = []
+        for spec in self.specs:
+            if spec.backend and spec.backend not in seen:
+                seen.append(spec.backend)
+        return seen
+
+    def precisions(self, backend: Optional[str] = None) -> List[str]:
+        return [s.precision for s in self.specs
+                if s.precision and (backend is None or s.backend == backend)]
 
     def variants(self) -> List[str]:
         return [s.variant for s in self.specs if s.variant]
@@ -122,12 +160,67 @@ def resolve_model(spec: ModelSpec, engine_name: str = '', cache_dir: Optional[Pa
     raise ValueError(f'ModelSpec needs a repo_id or url: {spec}')
 
 
-def resolve_family(family: ModelFamily, engine_name: str, config: Optional[Dict] = None, cache_dir: Optional[Path] = None) -> Path:
+def select_spec(family: ModelFamily, engine_name: str, config: Optional[Dict] = None,
+                preference: Optional[List[str]] = None,
+                available_backends: Optional[List[str]] = None) -> ModelSpec:
+    """
+    Select a ModelSpec per docs/specs/model-backends.md §3.
+
+    Priority: explicit variant/size/backend+precision params → per-model
+    backend override → global backend preference order → family default.
+    `available_backends` filters backends importable on this platform
+    (None = no filtering).
+    """
+    config = config or {}
+
+    variant = config.get('variant')
+    size = config.get('size')
+    backend = config.get('backend')
+    precision = config.get('precision')
+
+    # 1. explicit selection wins outright
+    if variant:
+        spec = family.by_variant(variant)
+        if spec is None:
+            raise ValueError(f'Unknown variant "{variant}" for {engine_name}, available: {family.variants()}')
+        return spec
+    if backend or precision:
+        spec = family.by_backend(backend or '', precision=precision, size=size)
+        if spec is not None:
+            return spec
+        if backend:
+            logger.warning(f'Backend "{backend}"{" precision " + precision if precision else ""} not available for {engine_name}, falling back to preference order')
+    # 2/3. backend override or global preference order, narrowed by size
+    order = []
+    if backend and not precision:
+        order.append(backend)
+    for entry in (preference or DEFAULT_BACKEND_PREFERENCE):
+        if entry not in order:
+            order.append(entry)
+
+    candidates = [s for s in family.specs if (size is None or s.size == size)]
+    if not candidates:
+        raise ValueError(f'Unknown size "{size}" for {engine_name}, available: {family.sizes()}')
+    for candidate in order:
+        for spec in candidates:
+            if spec.backend == candidate:
+                if available_backends is not None and candidate not in available_backends:
+                    continue
+                return spec
+
+    # 4. family default (even when its backend is unavailable — the engine
+    # will report unavailable with a clear message)
+    return family.default()
+
+
+def resolve_family(family: ModelFamily, engine_name: str, config: Optional[Dict] = None, cache_dir: Optional[Path] = None,
+                   preference: Optional[List[str]] = None) -> Path:
     """
     Resolve a ModelFamily using per-engine config overrides.
 
-    Supported config keys: `variant`, `size`, `model_file` (explicit local
-    path override, skipping downloads entirely).
+    Supported config keys: `variant`, `size`, `backend`, `precision`,
+    `model_path` (explicit local path override, skipping downloads
+    entirely). Spec selection follows docs/specs/model-backends.md §3.
     """
     config = config or {}
     explicit = config.get('model_path')
@@ -137,22 +230,18 @@ def resolve_family(family: ModelFamily, engine_name: str, config: Optional[Dict]
             return path
         logger.warning(f'Configured model_path does not exist: {path}, falling back to automatic resolution')
 
-    variant = config.get('variant')
-    size = config.get('size')
-
-    spec = None
-    if variant:
-        spec = family.by_variant(variant)
-        if spec is None:
-            raise ValueError(f'Unknown variant "{variant}" for {engine_name}, available: {family.variants()}')
-    elif size:
-        spec = family.by_size(size)
-        if spec is None:
-            raise ValueError(f'Unknown size "{size}" for {engine_name}, available: {family.sizes()}')
-    if spec is None:
-        spec = family.default()
-
+    spec = select_spec(family, engine_name, config, preference=preference)
     return resolve_model(spec, engine_name=engine_name, cache_dir=cache_dir)
+
+
+def selected_spec(family: ModelFamily, engine_name: str, config: Optional[Dict] = None,
+                  preference: Optional[List[str]] = None) -> ModelSpec:
+    """Resolve which ModelSpec a config selects, without downloading."""
+    config = config or {}
+    explicit = config.get('model_path')
+    if explicit and Path(explicit).exists():
+        return family.default()
+    return select_spec(family, engine_name, config, preference=preference)
 
 
 def resolve_with_legacy_dir(family: ModelFamily, engine_name: str, config: Optional[Dict] = None, legacy_dir: Optional[Path] = None, cache_dir: Optional[Path] = None) -> Path:

@@ -20,7 +20,7 @@ from loguru import logger
 from PIL import Image
 
 from ...engines.models import ModelFamily, ModelSpec, device_preference, log_model_resolved, resolve_model
-from ...pipeline.base import BaseDetector
+from ...pipeline.base import BaseDetector, Param, resolve_params
 from ...pipeline.data_types import DetectionData, EngineCapabilities, ImageProperties, OcrDetectionResult
 from ...pipeline.utils import input_to_pil_image, pil_image_to_numpy_array, quad_to_bounding_box, rectangle_to_bounding_box
 
@@ -30,6 +30,8 @@ CTD_FAMILY = ModelFamily(
         ModelSpec(
             filename='comictextdetector.pt',
             url='https://github.com/zyddnys/manga-image-translator/releases/download/beta-0.3/comictextdetector.pt',
+            backend='torch',
+            precision='fp32',
         ),
     ],
 )
@@ -47,6 +49,7 @@ class ComicTextDetector(BaseDetector):
     threading_support = True
     requirements = ['torch', 'opencv-python-headless', 'pyclipper', 'shapely', 'scipy']
     model_url = 'https://github.com/kha-white/comic-text-detector'
+    detection_granularity = 'line'
     capabilities = EngineCapabilities(
         symbols=False,
         symbol_bounding_boxes=False,
@@ -61,9 +64,20 @@ class ComicTextDetector(BaseDetector):
         detection_confidence=False,
         recognition_confidence=False,
     )
+    PARAMS = [
+        Param('chunking', bool, default=True, help='Split long lines into chunks (mokuro-style)'),
+        Param('textheight', int, default=64, min=16, max=256, help='Line rectification height for chunking'),
+        Param('input_size', int, default=1024, min=256, max=2048, help='Model input size'),
+        Param('conf_thresh', float, default=0.4, min=0.0, max=1.0, help='Block detection confidence threshold'),
+        Param('nms_thresh', float, default=0.35, min=0.0, max=1.0, help='Block NMS threshold'),
+        Param('box_thresh', float, default=0.6, min=0.0, max=1.0, help='Line box score threshold'),
+        Param('force_cpu', bool, default=False, help='Force CPU inference'),
+        Param('device', str, default='auto', help='cpu/cuda/mps/auto'),
+        Param('model_path', str, default=None, help='Explicit local model path override'),
+    ]
 
     def __init__(self, config: Optional[dict] = None):
-        config = config or {}
+        params = resolve_params(self.__class__, config)
         try:
             import cv2  # noqa: F401
             import scipy  # noqa: F401
@@ -81,15 +95,18 @@ class ComicTextDetector(BaseDetector):
             model_path = resolve_model(CTD_FAMILY.default(), engine_name=self.name)
         log_model_resolved(self.readable_name, '', model_path)
 
-        device = device_preference(config)
+        device = device_preference({'force_cpu': params['force_cpu'], 'device': params['device']})
         logger.info(f'Loading comic text detector model, using device {device}')
-        self.text_detector_model = TextDetector(model_path=str(model_path), input_size=1024, device=device, act='leaky')
+        self.text_detector_model = TextDetector(
+            model_path=str(model_path), input_size=params['input_size'], device=device, act='leaky',
+            conf_thresh=params['conf_thresh'], nms_thresh=params['nms_thresh'])
         self._cv2 = __import__('cv2')
         self._torch = torch
         self._TextDetector = TextDetector
 
-        self.chunking = bool(config.get('chunking', True))
-        self.textheight = int(config.get('textheight', 64))
+        self.chunking = params['chunking']
+        self.textheight = params['textheight']
+        self.box_thresh = params['box_thresh']
 
         self.available = True
         self.log_capabilities()
@@ -199,13 +216,12 @@ class ComicTextDetector(BaseDetector):
                     chunks = [blk.get_transformed_region(img_np, line_idx, self.textheight)]
                     cut_points = []
 
-                h, w = None, None
                 if cut_points:
-                    # reconstruct chunk fractions along the line
-                    h, w = chunks[0].shape[:2] if hasattr(chunks[0], 'shape') else (self.textheight, 1)
+                    h, w = np.asarray(chunks[0]).shape[:2]
                     boundaries = [0] + list(cut_points) + [w]
                 else:
                     boundaries = [0, 1]
+                    w = 1
 
                 line_id = line_counter
                 line_counter += 1

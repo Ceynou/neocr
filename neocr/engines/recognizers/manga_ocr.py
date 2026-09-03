@@ -15,8 +15,8 @@ from typing import List, Optional
 from loguru import logger
 from PIL import Image
 
-from ...engines.models import ModelFamily, ModelSpec, device_preference, resolve_family
-from ...pipeline.base import BaseRecognizer
+from ...engines.models import ModelFamily, ModelSpec, device_preference
+from ...pipeline.base import BaseRecognizer, Param, resolve_params
 from ...pipeline.data_types import DetectionData, EngineCapabilities, OcrTextResult, RecognitionData
 
 MANGA_OCR_FAMILY = ModelFamily(
@@ -25,6 +25,8 @@ MANGA_OCR_FAMILY = ModelFamily(
         ModelSpec(
             filename='model.safetensors',
             repo_id='kha-white/manga-ocr-base',
+            backend='transformers',
+            precision='fp32',
         ),
     ],
 )
@@ -38,8 +40,9 @@ class MangaOcrRecognizer(BaseRecognizer):
     local = True
     languages = ['ja']
     threading_support = True
-    requirements = ['torch', 'transformers', 'jaconv', 'fugashi', 'unidic-lite']
+    requirements = ['torch', 'transformers', 'fugashi', 'unidic-lite']
     model_url = 'https://huggingface.co/kha-white/manga-ocr-base'
+    SETTING_OVERRIDES = ['language']
     capabilities = EngineCapabilities(
         symbols=False,
         symbol_bounding_boxes=False,
@@ -54,21 +57,25 @@ class MangaOcrRecognizer(BaseRecognizer):
         detection_confidence=False,
         recognition_confidence=False,
     )
+    PARAMS = [
+        Param('repo_id', str, default=None, help='HuggingFace repository or model path override'),
+        Param('force_cpu', bool, default=False, help='Force CPU inference'),
+        Param('device', str, default='auto', help='cpu/cuda/mps/auto'),
+    ]
 
-    def __init__(self, config: Optional[dict] = None):
-        config = config or {}
+    def __init__(self, config: Optional[dict] = None, language: str = 'ja'):
+        params = resolve_params(self.__class__, config)
         try:
             with self._silence():
                 import torch
-                import jaconv
                 from transformers import AutoTokenizer, ViTImageProcessor, VisionEncoderDecoderModel
         except ImportError:
-            logger.warning('torch/transformers/jaconv not available, Manga OCR will not work!')
+            logger.warning('torch/transformers not available, Manga OCR will not work!')
             return
 
-        repo_id = config.get('repo_id', MANGA_OCR_FAMILY.default().repo_id)
+        repo_id = params['repo_id'] or MANGA_OCR_FAMILY.default().repo_id
 
-        self.device = device_preference(config)
+        self.device = device_preference({'force_cpu': params['force_cpu'], 'device': params['device']})
         logger.info(f'Loading Manga OCR model, using device {self.device}')
         try:
             self.processor = ViTImageProcessor.from_pretrained(repo_id)
@@ -80,7 +87,6 @@ class MangaOcrRecognizer(BaseRecognizer):
         self.model.to(self.device)
         self.model.eval()
         self._torch = torch
-        self._jaconv = jaconv
 
         self.available = True
         self.log_capabilities()
@@ -101,8 +107,7 @@ class MangaOcrRecognizer(BaseRecognizer):
         x = self.processor(img, return_tensors='pt').pixel_values.to(self.device)
         with self._torch.no_grad():
             y = self.model.generate(x)[0].cpu()
-        text = self.tokenizer.decode(y, skip_special_tokens=True)
-        return self._jaconv.h2z(text, digit=True, ascii=True)
+        return self.tokenizer.decode(y, skip_special_tokens=True)
 
     def recognize_texts(self, image, crops, detections: Optional[List[DetectionData]] = None) -> OcrTextResult:
         results = []

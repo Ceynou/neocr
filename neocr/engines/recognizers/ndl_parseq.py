@@ -19,8 +19,8 @@ import numpy as np
 from loguru import logger
 from PIL import Image
 
-from ...engines.models import ModelFamily, ModelSpec, log_model_resolved, onnx_providers, resolve_with_legacy_dir
-from ...pipeline.base import BaseRecognizer
+from ...engines.models import ModelFamily, ModelSpec, log_model_resolved, resolve_with_legacy_dir
+from ...pipeline.base import BaseRecognizer, Param, resolve_params
 from ...pipeline.data_types import DetectionData, EngineCapabilities, OcrTextResult, RecognitionData
 
 _NDL_GITHUB = 'https://raw.githubusercontent.com/ndl-lab/ndlocr-lite/master/src/model'
@@ -33,16 +33,22 @@ NDL_PARSEQ_FAMILY = ModelFamily(
             filename='parseq-ndl-24x256-30-tiny-189epoch-tegaki3-r8data-202604.onnx',
             url=f'{_NDL_GITHUB}/parseq-ndl-24x256-30-tiny-189epoch-tegaki3-r8data-202604.onnx',
             variant='30',
+            backend='onnx',
+            precision='fp32',
         ),
         ModelSpec(
             filename='parseq-ndl-24x384-50-tiny-300epoch-tegaki3-r8data-202604.onnx',
             url=f'{_NDL_GITHUB}/parseq-ndl-24x384-50-tiny-300epoch-tegaki3-r8data-202604.onnx',
             variant='50',
+            backend='onnx',
+            precision='fp32',
         ),
         ModelSpec(
             filename='parseq-ndl-24x768-100-tiny-153epoch-tegaki3-r8data-202604.onnx',
             url=f'{_NDL_GITHUB}/parseq-ndl-24x768-100-tiny-153epoch-tegaki3-r8data-202604.onnx',
             variant='100',
+            backend='onnx',
+            precision='fp32',
         ),
     ],
 )
@@ -102,6 +108,7 @@ class NdlParseqRecognizer(BaseRecognizer):
     threading_support = True
     requirements = ['onnxruntime', 'pyyaml']
     model_url = 'https://github.com/ndl-lab/ndlocr-lite'
+    SETTING_OVERRIDES = ['language']
     capabilities = EngineCapabilities(
         symbols=False,
         symbol_bounding_boxes=False,
@@ -117,8 +124,17 @@ class NdlParseqRecognizer(BaseRecognizer):
         recognition_confidence=False,
     )
 
-    def __init__(self, config: Optional[dict] = None):
-        config = config or {}
+    PARAMS = [
+        Param('cascade', bool, default=True, help='Use the 30/50/100 model cascade (faster)'),
+        Param('cascade_overflow_30', int, default=25, min=1, help='Overflow length routing 30-model lines to the 50 model'),
+        Param('cascade_overflow_50', int, default=45, min=1, help='Overflow length routing 50-model lines to the 100 model'),
+        Param('cascade_split_len', int, default=98, min=1, help='Length triggering horizontal split-and-reread'),
+        Param('device', str, default='cpu', help='cpu/cuda/auto'),
+        Param('model_path', str, default=None, help='Explicit local model path override'),
+    ]
+
+    def __init__(self, config: Optional[dict] = None, language: str = 'ja'):
+        params = resolve_params(self.__class__, config)
         try:
             import onnxruntime as ort
             import yaml
@@ -131,16 +147,19 @@ class NdlParseqRecognizer(BaseRecognizer):
         self._charset_model_cls = _ParseqModel
         _ParseqModel.charlist = list(charobj['model']['charset_train'])
 
-        self.cascade = bool(config.get('cascade', True))
+        self.cascade = params['cascade']
+        self.overflow_30 = params['cascade_overflow_30']
+        self.overflow_50 = params['cascade_overflow_50']
+        self.split_len = params['cascade_split_len']
 
         opts = ort.SessionOptions()
         opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-        providers = onnx_providers(config)
+        providers = ['CPUExecutionProvider'] if params['device'] in ('cpu',) else ['CUDAExecutionProvider', 'CPUExecutionProvider']
 
         paths = {}
         for variant in ('100', '50', '30'):
             paths[variant] = resolve_with_legacy_dir(
-                NDL_PARSEQ_FAMILY, self.name, {**config, 'variant': variant}, legacy_dir=NDL_LEGACY_DIR)
+                NDL_PARSEQ_FAMILY, self.name, {**params, 'variant': variant}, legacy_dir=NDL_LEGACY_DIR)
         log_model_resolved(self.readable_name, 'cascade 30/50/100' if self.cascade else '100', paths['100'])
 
         self.model100 = _ParseqModel(ort.InferenceSession(str(paths['100']), sess_options=opts, providers=providers))
@@ -187,7 +206,7 @@ class NdlParseqRecognizer(BaseRecognizer):
         if len(list30) > 0:
             results30 = list(ex.map(self.model30.read, [t.npimg for t in list30]))
             for lineobj, pred_str in zip(list30, results30):
-                if len(pred_str) >= 25:
+                if len(pred_str) >= self.overflow_30:
                     list50.append(lineobj)
                 else:
                     lineobj.pred_str = pred_str
@@ -195,7 +214,7 @@ class NdlParseqRecognizer(BaseRecognizer):
         if len(list50) > 0:
             results50 = list(ex.map(self.model50.read, [t.npimg for t in list50]))
             for lineobj, pred_str in zip(list50, results50):
-                if len(pred_str) >= 45:
+                if len(pred_str) >= self.overflow_50:
                     list100.append(lineobj)
                 else:
                     lineobj.pred_str = pred_str
@@ -204,7 +223,7 @@ class NdlParseqRecognizer(BaseRecognizer):
             results100 = list(ex.map(self.model100.read, [t.npimg for t in list100]))
             for lineobj, pred_str in zip(list100, results100):
                 lineobj.pred_str = pred_str
-                if len(pred_str) >= 98 and lineobj.npimg.shape[0] < lineobj.npimg.shape[1]:
+                if len(pred_str) >= self.split_len and lineobj.npimg.shape[0] < lineobj.npimg.shape[1]:
                     base = lineobj.npimg
                     half = base.shape[1] // 2
                     list200.append(_RecogLine(base[:, :half, :], lineobj.idx, 100))

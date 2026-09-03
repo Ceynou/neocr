@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, urlparse
 from loguru import logger
 from PIL import Image
 
-from ...pipeline.base import BaseUnifiedEngine
+from ...pipeline.base import BaseUnifiedEngine, resolve_params
 from ...pipeline.data_types import (
     EngineCapabilities,
     ImageProperties,
@@ -32,6 +32,7 @@ class BingEngine(BaseUnifiedEngine):
     languages = ['*']
     threading_support = True
     requirements = ['curl_cffi']
+    SETTING_OVERRIDES = ['language', 'normalization_nfkc', 'normalization_cjk_spaces', 'normalization_strip_control', 'regex_filter']
     capabilities = EngineCapabilities(
         symbols=False,
         symbol_bounding_boxes=False,
@@ -46,15 +47,16 @@ class BingEngine(BaseUnifiedEngine):
         detection_confidence=False,
         recognition_confidence=False,
     )
+    PARAMS = []
 
     def __init__(self, config: Optional[dict] = None, language: str = 'ja'):
+        resolve_params(self.__class__, config)
         try:
             import curl_cffi
         except ImportError:
             logger.warning('curl_cffi not available, Bing will not work!')
             return
 
-        self.config = dict(config or {})
         self._curl_cffi = curl_cffi
         self.requests_session = curl_cffi.Session()
 

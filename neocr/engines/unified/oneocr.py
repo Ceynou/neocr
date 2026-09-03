@@ -15,7 +15,7 @@ from typing import Optional
 from loguru import logger
 from PIL import Image
 
-from ...pipeline.base import BaseUnifiedEngine
+from ...pipeline.base import BaseUnifiedEngine, Param, resolve_params
 from ...pipeline.data_types import (
     EngineCapabilities,
     ImageProperties,
@@ -56,10 +56,13 @@ class OneOCREngine(BaseUnifiedEngine):
         recognition_confidence=False,
     )
     requirements = ['oneocr', 'curl_cffi']
+    SETTING_OVERRIDES = ['language']
+    PARAMS = [
+        Param('url', str, default=None, help='URL for OneOCR service (ignored on Windows)'),
+    ]
 
     def __init__(self, config: Optional[dict] = None, language: str = 'ja'):
-        config = dict(config or {})
-        self.config = config
+        params = resolve_params(self.__class__, config)
 
         if sys.platform == 'win32':
             if int(platform.release()) < 10:
@@ -83,7 +86,7 @@ class OneOCREngine(BaseUnifiedEngine):
                     self.log_capabilities()
                     logger.info('OneOCR ready')
         else:
-            url = config.get('url')
+            url = params['url']
             if not url:
                 logger.warning('Error reading URL from config, OneOCR will not work!')
                 return

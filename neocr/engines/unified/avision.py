@@ -9,7 +9,7 @@ from typing import Optional
 from loguru import logger
 from PIL import Image
 
-from ...pipeline.base import BaseUnifiedEngine
+from ...pipeline.base import BaseUnifiedEngine, Param, resolve_params
 from ...pipeline.data_types import (
     BoundingBox,
     EngineCapabilities,
@@ -46,6 +46,25 @@ class AppleVisionEngine(BaseUnifiedEngine):
         recognition_confidence=False,
     )
     requirements = ['pyobjc']
+    SETTING_OVERRIDES = ['language']
+    capabilities = EngineCapabilities(
+        symbols=False,
+        symbol_bounding_boxes=False,
+        words=False,
+        word_bounding_boxes=False,
+        lines=True,
+        line_bounding_boxes=True,
+        paragraphs=False,
+        paragraph_bounding_boxes=False,
+        masks=False,
+        classes=False,
+        detection_confidence=False,
+        recognition_confidence=False,
+    )
+    PARAMS = [
+        Param('fast_mode', bool, default=False, help='Use the fast recognition level (less accurate)'),
+        Param('language_correction', bool, default=True, help='Apply language correction during recognition'),
+    ]
 
     def __init__(self, config: Optional[dict] = None, language: str = 'ja'):
         if sys.platform != 'darwin':
@@ -61,10 +80,9 @@ class AppleVisionEngine(BaseUnifiedEngine):
             logger.warning('pyobjc not available, Apple Vision will not work!')
             return
 
-        config = dict(config or {})
-        self.config = config
-        self.recognition_level = Vision.VNRequestTextRecognitionLevelFast if config.get('fast_mode', False) else Vision.VNRequestTextRecognitionLevelAccurate
-        self.language_correction = config.get('language_correction', True)
+        params = resolve_params(self.__class__, config)
+        self.recognition_level = Vision.VNRequestTextRecognitionLevelFast if params['fast_mode'] else Vision.VNRequestTextRecognitionLevelAccurate
+        self.language_correction = params['language_correction']
         self.language = [language, 'en']
         self._Vision = Vision
         self._objc = objc

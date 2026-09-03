@@ -21,14 +21,14 @@ from loguru import logger
 from PIL import Image
 
 from ...engines.models import ModelFamily, ModelSpec, log_model_resolved, resolve_family
-from ...pipeline.base import BaseRecognizer
+from ...pipeline.base import BaseRecognizer, Choice, Param, resolve_params
 from ...pipeline.data_types import DetectionData, EngineCapabilities, OcrTextResult, RecognitionData
 
 MANGA_OCR_TFLITE_FAMILY = ModelFamily(
     name='manga_ocr_tflite',
     specs=[
-        ModelSpec(filename='encoder_int8.tflite', repo_id='jgalamba/manga-ocr-kvcache-tflite', variant='int8'),
-        ModelSpec(filename='encoder_fp16.tflite', repo_id='jgalamba/manga-ocr-kvcache-tflite', variant='fp16'),
+        ModelSpec(filename='encoder_int8.tflite', repo_id='jgalamba/manga-ocr-kvcache-tflite', variant='int8', backend='tflite', precision='int8'),
+        ModelSpec(filename='encoder_fp16.tflite', repo_id='jgalamba/manga-ocr-kvcache-tflite', variant='fp16', backend='tflite', precision='fp16'),
     ],
 )
 
@@ -80,7 +80,8 @@ class MangaOcrTfliteRecognizer(BaseRecognizer):
     local = True
     languages = ['ja']
     threading_support = True
-    requirements = ['tflite-runtime or tensorflow', 'jaconv']
+    requirements = ['tflite-runtime or tensorflow']
+    SETTING_OVERRIDES = ['language']
     model_url = 'https://huggingface.co/jgalamba/manga-ocr-kvcache-tflite'
     capabilities = EngineCapabilities(
         symbols=False,
@@ -97,8 +98,15 @@ class MangaOcrTfliteRecognizer(BaseRecognizer):
         recognition_confidence=False,
     )
 
-    def __init__(self, config: Optional[dict] = None):
-        config = config or {}
+    PARAMS = [
+        Param('variant', choices=Choice(['int8', 'fp16']), default='int8', help='Encoder precision variant'),
+        Param('max_new_tokens', int, default=128, min=1, max=512, help='Max generated tokens'),
+        Param('num_threads', int, default=4, min=1, max=32, help='Interpreter threads (0 = default)'),
+        Param('model_path', str, default=None, help='Explicit local model path override'),
+    ]
+
+    def __init__(self, config: Optional[dict] = None, language: str = 'ja'):
+        params = resolve_params(self.__class__, config)
         try:
             import jaconv
         except ImportError:
@@ -106,7 +114,7 @@ class MangaOcrTfliteRecognizer(BaseRecognizer):
             return
 
         try:
-            encoder_path = resolve_family(MANGA_OCR_TFLITE_FAMILY, self.name, config)
+            encoder_path = resolve_family(MANGA_OCR_TFLITE_FAMILY, self.name, params)
             decoder_path = resolve_family(
                 ModelFamily(name='manga_ocr_tflite_decoder', specs=[DECODER_FILE]), self.name, config)
             vocab_path = resolve_family(
@@ -118,7 +126,7 @@ class MangaOcrTfliteRecognizer(BaseRecognizer):
 
         logger.info('Loading Manga OCR (TFLite) models')
         try:
-            self.encoder = _load_interpreter(encoder_path, num_threads=int(config.get('num_threads', 4) or 4))
+            self.encoder = _load_interpreter(encoder_path, num_threads=params['num_threads'] or None)
             self.decoder = _load_interpreter(decoder_path)
             self.encoder.allocate_tensors()
             self.decoder.allocate_tensors()
@@ -129,8 +137,7 @@ class MangaOcrTfliteRecognizer(BaseRecognizer):
         except Exception as e:
             logger.warning(f'Could not load Manga OCR (TFLite): {e}')
             return
-        self._jaconv = jaconv
-        self.max_new_tokens = int(config.get('max_new_tokens', MAX_NEW_TOKENS))
+        self.max_new_tokens = params['max_new_tokens']
 
         self.available = True
         self.log_capabilities()
@@ -175,8 +182,7 @@ class MangaOcrTfliteRecognizer(BaseRecognizer):
             cur = int(np.argmax(logits[0]))
             pos += 1
 
-        text = ''.join(self.vocab.get(i, '') for i in ids)
-        return self._jaconv.h2z(text, digit=True, ascii=True)
+        return ''.join(self.vocab.get(i, '') for i in ids)
 
     def recognize_texts(self, image, crops, detections: Optional[List[DetectionData]] = None) -> OcrTextResult:
         results = []

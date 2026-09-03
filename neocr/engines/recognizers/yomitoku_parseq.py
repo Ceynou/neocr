@@ -4,14 +4,13 @@ YomiToku PARSeq — scene text line recognition for Japanese.
 PARSeq transformer (ViT encoder + autoregressive decoder) from the
 YomiToku open beta, loaded as torch safetensors. Rotates vertical line
 crops, resizes with padding to 32x800 and decodes with a charset
-tokenizer, NFKC-normalizing the output.
+tokenizer.
 
 Model weights: CC BY-NC-SA 4.0 (non-commercial).
 Vendored model definition from https://github.com/kotaro-kinoshita/yomitoku
 v0.6.0 (see _vendor/yomitoku).
 """
 
-import unicodedata
 from pathlib import Path
 
 from typing import List, Optional
@@ -21,15 +20,15 @@ from loguru import logger
 from PIL import Image
 
 from ...engines.models import ModelFamily, ModelSpec, device_preference
-from ...pipeline.base import BaseRecognizer
+from ...pipeline.base import BaseRecognizer, Choice, Param, resolve_params
 from ...pipeline.data_types import DetectionData, EngineCapabilities, OcrTextResult, RecognitionData
 from ...pipeline.utils import input_to_pil_image
 
 YOMITOKU_PARSEQ_FAMILY = ModelFamily(
     name='yomitoku_parseq',
     specs=[
-        ModelSpec(filename='model.safetensors', repo_id='KotaroKinoshita/yomitoku-text-recognizer-parseq-open-beta', variant='base'),
-        ModelSpec(filename='model.safetensors', repo_id='KotaroKinoshita/yomitoku-text-recognizer-parseq-small-open-beta', variant='small'),
+        ModelSpec(filename='model.safetensors', repo_id='KotaroKinoshita/yomitoku-text-recognizer-parseq-open-beta', variant='base', backend='torch', precision='fp32'),
+        ModelSpec(filename='model.safetensors', repo_id='KotaroKinoshita/yomitoku-text-recognizer-parseq-small-open-beta', variant='small', backend='torch', precision='fp32'),
     ],
 )
 
@@ -45,6 +44,7 @@ class YomitokuParseqRecognizer(BaseRecognizer):
     languages = ['ja', 'en']
     threading_support = True
     requirements = ['torch', 'torchvision', 'timm', 'opencv-python-headless', 'omegaconf']
+    SETTING_OVERRIDES = ['language']
     model_url = 'https://huggingface.co/KotaroKinoshita/yomitoku-text-recognizer-parseq-open-beta'
     capabilities = EngineCapabilities(
         symbols=False,
@@ -61,8 +61,17 @@ class YomitokuParseqRecognizer(BaseRecognizer):
         recognition_confidence=True,
     )
 
-    def __init__(self, config: Optional[dict] = None):
-        config = config or {}
+    PARAMS = [
+        Param('variant', choices=Choice(['base', 'small']), default='base', help='Model variant'),
+        Param('repo_id', str, default=None, help='HuggingFace repository override'),
+        Param('batch_size', int, default=32, min=1, help='Recognition batch size'),
+        Param('force_cpu', bool, default=False, help='Force CPU inference'),
+        Param('device', str, default='auto', help='cpu/cuda/mps/auto'),
+        Param('model_path', str, default=None, help='Explicit local model path override'),
+    ]
+
+    def __init__(self, config: Optional[dict] = None, language: str = 'ja'):
+        params = resolve_params(self.__class__, config)
         try:
             import cv2
             import torch
@@ -72,9 +81,9 @@ class YomitokuParseqRecognizer(BaseRecognizer):
             logger.warning(f'Dependencies not available ({e}), YomiToku PARSeq will not work!')
             return
 
-        variant = config.get('variant', 'base')
-        repo_id = config.get('repo_id', YOMITOKU_PARSEQ_FAMILY.by_variant(variant).repo_id)
-        self.device = device_preference(config)
+        variant = params['variant']
+        repo_id = params['repo_id'] or YOMITOKU_PARSEQ_FAMILY.by_variant(variant).repo_id
+        self.device = device_preference({'force_cpu': params['force_cpu'], 'device': params['device']})
         logger.info(f'Loading YomiToku PARSeq model, using device {self.device}')
 
         self.img_size = (32, 800) if variant == 'base' else (32, 512)
@@ -110,7 +119,7 @@ class YomitokuParseqRecognizer(BaseRecognizer):
             charset = f.read()
         self.tokenizer = ParseqTokenizer(charset)
         self.model.tokenizer = self.tokenizer
-        self.batch_size = int(config.get('batch_size', 32))
+        self.batch_size = params['batch_size']
 
         self.available = True
         self.log_capabilities()
@@ -162,7 +171,7 @@ class YomitokuParseqRecognizer(BaseRecognizer):
                 pred, score = self.tokenizer.decode(p)
                 for j, (text, s) in enumerate(zip(pred, score)):
                     idx = index_map[start + j]
-                    texts[idx] = unicodedata.normalize('NFKC', text)
+                    texts[idx] = text
                     scores[idx] = float(s)
 
         results = [

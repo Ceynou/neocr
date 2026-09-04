@@ -18,6 +18,7 @@ that produces output passes.
 
 import argparse
 import json
+import re
 import sys
 import time
 from pathlib import Path
@@ -25,7 +26,6 @@ from typing import List, Optional
 
 from loguru import logger
 
-from .config import config
 from .pipeline.pipeline import build_pipeline
 from .pipeline.data_types import OcrResult
 
@@ -72,7 +72,17 @@ def flatten_result(result: OcrResult):
 
 
 def load_ground_truth(path: Path):
-    data = json.loads(path.read_text(encoding='utf-8'))
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except json.JSONDecodeError as e:
+        # tolerate hand-edited ground truth (e.g. a missing comma between blocks)
+        text = path.read_text(encoding='utf-8')
+        text = re.sub(r'\}\s*\{', '},\n{', text)
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError:
+            logger.warning(f'{path.name}: malformed ground truth JSON ({e}); skipping file')
+            return None, None, None
     gt_lines = []
     for block in data.get('blocks', []):
         for text, quad in zip(block.get('lines', []), block.get('lines_coords', [])):
@@ -135,6 +145,8 @@ def evaluate_image(pipeline, image_path: Path, gt_path: Path):
         pass
 
     img_width, img_height, gt_lines = load_ground_truth(gt_path)
+    if gt_lines is None:
+        return {'error': 'invalid ground truth', 'elapsed': 0.0}
     img = Image.open(image_path).convert('RGB')
 
     start = time.monotonic()
@@ -190,13 +202,37 @@ def find_test_data(paths: List[str]):
     return [img for img in images if img.with_suffix('.json').exists()]
 
 
+_BENCHMARK_ONLY_ARGS = ('--region-detector', '--det', '--rec')
+
+
 def main():
+    import sys as _sys
     argparser = argparse.ArgumentParser(prog='neocr-benchmark', description=__doc__)
     argparser.add_argument('--detector', type=str, help='Detector engine name')
+    argparser.add_argument('--region-detector', type=str, help='Optional region detector (cascade, docs/specs/detector-cascades.md)')
     argparser.add_argument('--recognizer', type=str, help='Recognizer engine name')
     argparser.add_argument('--engine', type=str, help='Unified engine name (overrides detector/recognizer)')
     argparser.add_argument('paths', nargs='*', help='Image files or a directory (default: ./test_ocr)')
-    args = argparser.parse_args()
+    args, _unknown = argparser.parse_known_args()
+
+    # strip benchmark-only flags before importing the main config (its
+    # argparse runs at import and would reject them)
+    argv = list(_sys.argv[1:])
+    cleaned = []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg in _BENCHMARK_ONLY_ARGS:
+            i += 2
+            continue
+        if arg.startswith('--region-detector='):
+            i += 1
+            continue
+        cleaned.append(arg)
+        i += 1
+    _sys.argv = [_sys.argv[0]] + cleaned
+
+    from .config import config
 
     images = find_test_data(args.paths)
     if not images:
@@ -204,7 +240,8 @@ def main():
         sys.exit(1)
 
     pipeline = build_pipeline(args.detector, args.recognizer, args.engine, config.get_engine,
-                              language=config.get_general('language'))
+                              language=config.get_general('language'),
+                              region_detector_name=args.region_detector)
     if pipeline is None or not pipeline.available:
         logger.error('Requested pipeline is not available')
         sys.exit(1)

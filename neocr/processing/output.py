@@ -18,6 +18,7 @@ from pathlib import Path
 from loguru import logger
 
 from ..config import config
+from ..pipeline.settings import Settings, normalize_text
 from ..state import state
 from .text_filtering import TextFiltering
 
@@ -138,20 +139,29 @@ class SecondPassThread:
 class OutputResult:
     def __init__(self):
         self.screen_capture_periodic = config.get_general('screen_capture_delay_seconds') != -1
-        self.json_output = config.get_general('output_format') == 'json'
         self.verbosity = config.get_general('verbosity')
         self.notifications = config.get_general('notifications')
-        self.reorder_text = config.get_general('reorder_text')
-        self.line_separator = '' if config.get_general('join_lines') else config.get_general('line_separator').encode().decode('unicode_escape')
-        self.paragraph_separator = '' if config.get_general('join_paragraphs') else config.get_general('paragraph_separator').encode().decode('unicode_escape')
         self.write_to = config.get_general('write_to')
         self.wayland_use_wlclipboard = config.get_general('wayland_use_wlclipboard')
-        self.filtering = TextFiltering()
+        self._filterings = {}
         self.second_pass_thread = SecondPassThread()
         self.previous_image = None
 
-    def _post_process(self, text):
+    def _settings_key(self, settings: Settings):
+        return tuple(sorted(settings.values.items()))
+
+    def _get_filtering(self, settings: Settings):
+        key = self._settings_key(settings)
+        if key not in self._filterings:
+            self._filterings[key] = TextFiltering(settings)
+        return self._filterings[key]
+
+    def _post_process(self, text, settings: Settings):
         import jaconv
+
+        line_separator = '' if settings.join_lines else settings.line_separator.encode().decode('unicode_escape')
+        paragraph_separator = '' if settings.join_paragraphs else settings.paragraph_separator.encode().decode('unicode_escape')
+        filtering = self._get_filtering(settings)
 
         paragraphs = []
 
@@ -159,30 +169,34 @@ class OutputResult:
         for line in text:
             if line == '\n':
                 if current_paragraph:
-                    paragraph = self.line_separator.join(current_paragraph)
+                    paragraph = line_separator.join(current_paragraph)
                     paragraphs.append(paragraph)
                     current_paragraph = []
                 continue
             line = line.replace('…', '...')
             line = re.sub('[・.]{2,}', lambda x: (x.end() - x.start()) * '.', line)
-            is_cj_text = self.filtering.cj_regex.search(line)
+            is_cj_text = filtering.cj_regex.search(line)
             if is_cj_text:
-                current_paragraph.append(jaconv.h2z(''.join(line.split()), ascii=True, digit=True))
+                line = ''.join(line.split())
+                if settings.normalization_h2z:
+                    line = jaconv.h2z(line, ascii=True, digit=True)
+                current_paragraph.append(line)
             else:
                 current_paragraph.append(re.sub(r'\s+', ' ', line).strip())
 
         if current_paragraph:
-            paragraph = self.line_separator.join(current_paragraph)
+            paragraph = line_separator.join(current_paragraph)
             paragraphs.append(paragraph)
 
-        text = self.paragraph_separator.join(paragraphs)
+        text = paragraph_separator.join(paragraphs)
+        text = normalize_text(text, settings)
         return text
 
-    def _extract_lines_from_result(self, result_data):
+    def _extract_lines_from_result(self, result_data, settings):
         lines = []
         for p in result_data.paragraphs:
             for l in p.lines:
-                lines.append(self.filtering.get_line_text(l).strip())
+                lines.append(self._get_filtering(settings).get_line_text(l).strip())
             lines.append('\n')
         return lines
 
@@ -225,7 +239,7 @@ class OutputResult:
             import pyperclip
             pyperclip.copy(string)
 
-    def _send_output(self, img_or_path, string):
+    def _send_output(self, img_or_path, string, settings):
         if self.write_to == 'websocket':
             state.websocket_server_thread.send_text(string)
         elif self.write_to == 'clipboard':
@@ -235,16 +249,17 @@ class OutputResult:
                 file_name = img_or_path.name
             else:
                 file_name = datetime.now().strftime('%Y-%m-%d-%H-%M-%S')
-            extension = '.json' if self.json_output else '.txt'
+            extension = '.json' if settings.output_format == 'json' else '.txt'
             file_path = Path(self.write_to) / (str(file_name) + extension)
             with file_path.open('a', encoding='utf-8') as f:
                 f.write(string)
 
-    def __call__(self, img_or_path, screen_capture_properties, filter_text, auto_pause, notify, request_config=None):
+    def __call__(self, img_or_path, screen_capture_properties, filter_text, auto_pause, notify, request_config=None, request_settings=None):
         engine_index_local = state.engine_index
         engine_instance = state.engine_instances[engine_index_local]
         if request_config is not None:
             engine_instance = request_config
+        settings = request_settings or getattr(engine_instance, 'settings', None) or Settings()
         two_pass_processing_active = False
         result_data = None
 
@@ -275,7 +290,7 @@ class OutputResult:
                 if not res2:
                     logger.opt(colors=True).warning(f'<cyan>{engine_name}</> reported an error after {processing_time:0.03f}s: {{}}', result_data_2)
                 else:
-                    changed_lines_count, recovered_lines_count, changed_regions_image = self.filtering.find_changed_lines(img_or_path, result_data_2)
+                    changed_lines_count, recovered_lines_count, changed_regions_image = self._get_filtering(settings).find_changed_lines(img_or_path, result_data_2)
 
                     if changed_lines_count or recovered_lines_count:
                         if self.verbosity != 0:
@@ -339,25 +354,25 @@ class OutputResult:
                     if window_x is not None and window_y is not None:
                         result_data.image_properties.window_x = int(window_x)
                         result_data.image_properties.window_y = int(window_y)
-                if self.reorder_text:
-                    result_data = self.filtering.order_paragraphs_and_lines(result_data, filter_text)
-                result_data_text = self._extract_lines_from_result(result_data)
+                if settings.reorder_text:
+                    result_data = self._get_filtering(settings).order_paragraphs_and_lines(result_data, filter_text)
+                result_data_text = self._extract_lines_from_result(result_data, settings)
             else:
                 result_data_text = result_data.whole_image_texts
         else:
             result_data_text = result_data
 
         if filter_text:
-            changed_lines, changed_lines_count = self.filtering.find_changed_lines_text(result_data_text, two_pass_processing_active, recovered_lines_count)
+            changed_lines, changed_lines_count = self._get_filtering(settings).find_changed_lines_text(result_data_text, two_pass_processing_active, recovered_lines_count)
             if self.screen_capture_periodic and not changed_lines_count:
                 if state.auto_pause_handler and auto_pause:
                     state.auto_pause_handler.allow_auto_pause.set()
                 return
-            output_text = self._post_process(changed_lines)
+            output_text = self._post_process(changed_lines, settings)
         else:
-            output_text = self._post_process(result_data_text)
+            output_text = self._post_process(result_data_text, settings)
 
-        if self.json_output:
+        if settings.output_format == 'json':
             output_string = json.dumps(asdict(result_data), ensure_ascii=False)
         else:
             output_string = output_text
@@ -375,7 +390,7 @@ class OutputResult:
         if notify and self.notifications:
             state.notifier.send(title='neocr', message='Text recognized: ' + output_text, urgency=get_notification_urgency())
 
-        self._send_output(img_or_path, output_string)
+        self._send_output(img_or_path, output_string, settings)
 
         if state.auto_pause_handler and auto_pause:
             if not state.paused.is_set():

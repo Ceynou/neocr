@@ -96,8 +96,9 @@ class TrayGUI:
                 return func
 
             engine_menu_items = []
-            for i, name in enumerate(self.engine_names):
-                engine_menu_items.append(pystrayfix.MenuItem(name, make_action_func(i), checked=make_checked_func(i)))
+            for name, loaded in self.engine_names:
+                label = name if loaded else f'{name} (load)'
+                engine_menu_items.append(pystrayfix.MenuItem(label, make_action_func(name), checked=make_checked_func(name)))
 
             engine_menu = pystrayfix.Menu(*engine_menu_items)
             capture_item = pystrayfix.MenuItem('Take a screenshot', self.on_capture_clicked, visible=self.screen_capture_enabled or self.obs_enabled)
@@ -170,10 +171,10 @@ class TrayGUI:
     def on_log_viewer_launch_clicked(self, icon, item):
         self.send_to_main('launch_log_viewer')
 
-    def on_engine_clicked(self, engine_index):
-        if engine_index != self.current_engine_index:
-            self.current_engine_index = engine_index
-            self.send_to_main('change_engine', engine_index)
+    def on_engine_clicked(self, engine_name):
+        if engine_name != self.current_engine_index:
+            self.current_engine_index = engine_name
+            self.send_to_main('change_engine', engine_name)
             self.icon.update_menu()
 
     def on_quit_clicked(self, icon, item):

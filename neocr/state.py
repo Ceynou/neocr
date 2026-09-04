@@ -53,6 +53,7 @@ class State:
         self.screen_capture_periodic = False
         self.coordinate_picker_process = None
         self.active_engine_config = None
+        self.pipeline_manager = None
         self.language = None
 
     def reset(self):

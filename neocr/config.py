@@ -38,8 +38,16 @@ parser.add_argument('-cpm', '--crop_padding_mode', type=str, default=argparse.SU
                     help='How detector boxes are padded before cropping: "contact" (default, dilate up to a cap stopping halfway to neighbouring boxes), "uniform" or "none".')
 parser.add_argument('-cpr', '--crop_padding_ratio', type=float, default=argparse.SUPPRESS,
                     help='Padding ratio (fraction of the box short side) used with contact/uniform crop padding. Default 0.3.')
+parser.add_argument('--pipeline', type=str, default=argparse.SUPPRESS,
+                    help='Named pipeline to use (one-shot/preload); resolves [pipeline.<name>] sections, unified engines or detector+recognizer pairs.')
+parser.add_argument('--preload', type=str, default=argparse.SUPPRESS,
+                    help='Comma-separated pipelines to preload at launch (overrides the engines setting).')
 parser.add_argument('--list-engines', action='store_true',
                     help='List all available detector, recognizer and unified engines with their capabilities and languages, then exit.')
+parser.add_argument('--list-pipelines', action='store_true',
+                    help='List every known pipeline (named sections, unified engines, detector+recognizer pairs) with composed capabilities, then exit.')
+parser.add_argument('--strict', action='store_true',
+                    help='With --list-engines: exit non-zero when engines are missing their PARAMS schema.')
 parser.add_argument('-p', '--pause_at_startup', type=str2bool, nargs='?', const=True, default=argparse.SUPPRESS,
                     help='Pause at startup.')
 parser.add_argument('-d', '--delete_images', type=str2bool, nargs='?', const=True, default=argparse.SUPPRESS,

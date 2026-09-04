@@ -101,15 +101,20 @@ def resolve_params(engine_class, config: Optional[dict] = None) -> dict:
     Validate a config dict against an engine's PARAMS schema
     (docs/specs/model-parameters.md §1): unknown keys warn, types coerce,
     ranges clamp, choices validate. Returns name -> effective value.
+    Keys listed in the engine's SETTING_OVERRIDES are settings, not
+    parameters: they are tolerated here and consumed by the settings
+    layering instead (docs/specs/settings-layering.md).
     """
     config = dict(config or {})
     schema = params_schema(engine_class)
     result = {}
     for param in schema:
         result[param.name] = param.validate(config.get(param.name, param.default))
+    override_keys = set(getattr(engine_class, 'SETTING_OVERRIDES', None) or [])
     for key in config:
-        if key not in result:
-            logger.warning(f'Unknown parameter "{key}" for {getattr(engine_class, "name", engine_class)} (known: {", ".join(result.keys())})')
+        if key in result or key in override_keys:
+            continue
+        logger.warning(f'Unknown parameter "{key}" for {getattr(engine_class, "name", engine_class)} (known: {", ".join(result.keys())})')
     return result
 
 # Method names used for duck-typing contracts

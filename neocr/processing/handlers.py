@@ -41,11 +41,12 @@ class StateHandlers:
         elif user_input.lower() != '' and user_input.lower() in state.engine_keys:
             state.engine_index = state.engine_keys.index(user_input.lower())
         if state.engine_index != old_engine_index:
-            new_engine_name = state.engine_instances[state.engine_index].readable_name
+            pipeline = state.engine_instances[state.engine_index]
+            new_engine_name = pipeline.readable_name
             if notify and state.notifier:
                 state.notifier.send(title='neocr', message=f'Switched to {new_engine_name}', urgency=_get_notification_urgency())
             if notify_tray and self.tray_enabled and state.tray_command_queue:
-                state.tray_command_queue.put(('update_engine', state.engine_index))
+                state.tray_command_queue.put(('update_engine', pipeline.name))
             logger.opt(colors=True).info(f'Switched to <cyan>{new_engine_name}</>!')
             _sync_active_engine_config()
 

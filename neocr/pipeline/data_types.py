@@ -80,6 +80,7 @@ class Paragraph:
     bounding_box: BoundingBox
     lines: List[Line] = field(default_factory=list)
     writing_direction: Optional[str] = None  # Optional: e.g., "LEFT_TO_RIGHT"
+    detection_metadata: Optional[dict] = None  # Region-detector metadata in cascades (class, confidence, mask ref)
 
 
 @dataclass

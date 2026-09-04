@@ -31,6 +31,7 @@ from .config import config
 from .state import State, state
 from .pipeline.pipeline import build_pipeline
 from .pipeline.data_types import OcrResult
+from .pipeline.settings import Settings
 from .engines.registry import AVAILABLE_DETECTORS, AVAILABLE_RECOGNIZERS, AVAILABLE_UNIFIED
 from .inputs.clipboard import ClipboardThread
 from .inputs.directory import DirectoryWatcher
@@ -46,8 +47,7 @@ from .processing.output import AutopauseTimer, OutputResult
 is_wayland = sys.platform == 'linux' and 'wayland' in os.environ.get('XDG_SESSION_TYPE', '')
 
 _non_path_inputs = ('screencapture', 'clipboard', 'websocket', 'unixsocket', 'obs')
-_request_pipelines = {}
-_request_pipelines_lock = threading.Lock()
+_engine_switch_lock = threading.Lock()
 
 
 def get_current_version():
@@ -75,8 +75,10 @@ def ensure_macos_permissions():
             exit_with_error(f'{name} permission is required. Please grant it in System Settings.')
 
 
-def list_engines():
-    from dataclasses import asdict
+def list_engines(strict: bool = False):
+    from .pipeline.base import params_schema
+
+    missing = []
 
     def show(kind, engines):
         if not engines:
@@ -89,157 +91,109 @@ def list_engines():
             location = 'local' if cls.local else 'remote'
             print(f'  {name:<16} {cls.readable_name:<34} languages: {languages:<14} platforms: {platforms:<14} {location}')
             print(f'  {"":<16} capabilities: {caps}')
-            if getattr(cls, 'requirements', None):
-                print(f'  {"":<16} requires: {", ".join(cls.requirements)}')
+            if not hasattr(cls, 'PARAMS'):
+                missing.append(f'{kind}:{name}')
+            for param in params_schema(cls):
+                print(f'  {"":<16} {param.describe()}')
 
     show('unified', AVAILABLE_UNIFIED)
     show('detector', AVAILABLE_DETECTORS)
     show('recognizer', AVAILABLE_RECOGNIZERS)
-    print('\nPair any detector with any recognizer: --detector <name> --recognizer <name>')
-    print('Or use a single-pass engine: --engine <name>')
-    print('Engine configurations accept per-model settings in [section] entries of the config file.')
+    if missing:
+        print(f'\nEngines missing a PARAMS schema: {", ".join(missing)}')
+        if strict:
+            sys.exit(1)
+    elif strict:
+        print('\nAll engines declare a PARAMS schema.')
+    return
 
 
-def parse_engine_entry(entry):
-    """Parse one `engines` config entry: 'unified_name' or 'detector+recognizer'."""
-    entry = entry.strip().lower()
-    if not entry:
-        return None
-    if '+' in entry:
-        parts = entry.split('+')
-        if len(parts) != 2:
-            logger.warning(f'Invalid engine configuration "{entry}" (expected detector+recognizer)')
-            return None
-        return ('pair', parts[0].strip(), parts[1].strip())
-    return ('unified', entry)
 
 
-def _assign_key(base, used):
-    for ch in base:
-        if ch.isalpha() and ch.lower() not in used:
-            used.add(ch.lower())
-            return ch.lower()
-    for code in range(ord('a'), ord('z') + 1):
-        ch = chr(code)
-        if ch not in used:
-            used.add(ch)
-            return ch
-    return ''
-
-
-def load_engines():
-    """Build the list of active pipelines from config. Returns (instances, keys)."""
-    output_format = config.get_general('output_format')
-    engines_setting = config.get_general('engines') or []
-    default_engine_setting = (config.get_general('engine') or '').strip()
-    secondary_engine_setting = (config.get_general('engine_secondary') or '').strip()
-    language = config.get_general('language')
-    crop_padding_mode = config.get_general('crop_padding_mode')
-    crop_padding_ratio = config.get_general('crop_padding_ratio')
-
-    def getter(section):
-        return config.get_engine(section)
-
-    entries = []
-    if isinstance(engines_setting, str):
-        entries = [e for e in engines_setting.split(',') if e.strip()]
-    elif isinstance(engines_setting, list):
-        entries = engines_setting
-
-    # CLI/config overrides for a single pipeline get priority in the list
-    override_detector = (config.get_general('detector') or '').strip()
-    override_recognizer = (config.get_general('recognizer') or '').strip()
-    override_unified = default_engine_setting
-    has_override = bool(override_unified or override_detector or override_recognizer)
-
-    if not entries and not has_override:
-        # default: canonical local pair + every unified engine
-        entries = ['ctd+manga_ocr'] + sorted(AVAILABLE_UNIFIED.keys())
-
-    parsed = [parse_engine_entry(e) for e in entries]
-    parsed = [p for p in parsed if p]
-    if has_override:
-        if override_unified:
-            parsed.insert(0, ('unified', override_unified.lower()))
-        elif override_recognizer:
-            parsed.insert(0, ('pair', override_detector.lower(), override_recognizer.lower()))
-
-    instances = []
-    used_keys = []
-    for spec in parsed:
-        if state.terminated.is_set():
-            break
-        if spec[0] == 'unified':
-            pipeline = build_pipeline(None, None, spec[1], getter, language, crop_padding_mode, crop_padding_ratio)
-            base_key = pipeline.unified.key if pipeline and pipeline.unified else spec[1]
+def apply_pipeline(name):
+    """Switch the active pipeline; None toggles pause (picker 'p' shortcut)."""
+    if name is None:
+        state.state_handlers.pause_handler()
+        return
+    manager = state.pipeline_manager
+    if manager is None:
+        return
+    pipeline = manager.get(name)
+    if pipeline is None or not pipeline.available:
+        logger.warning(f'Pipeline "{name}" could not be loaded')
+        return
+    with _engine_switch_lock:
+        for i, existing in enumerate(state.engine_instances):
+            if existing.name == pipeline.name:
+                state.engine_index = i
+                break
         else:
-            pipeline = build_pipeline(spec[1], spec[2], None, getter, language, crop_padding_mode, crop_padding_ratio)
-            base_key = spec[1][:1] or 'x'
-        if pipeline is None or not pipeline.available:
-            continue
-        if pipeline.unified is None and pipeline.detector is None:
-            # recognizer-only pipelines have no coordinates
-            if output_format == 'json':
-                logger.warning(f'Skipping {pipeline.readable_name} as it does not support JSON output')
-                continue
-        instances.append(pipeline)
-        used_keys.append(_assign_key(base_key, set(k for k in used_keys)))
-
-    return instances, used_keys
+            state.engine_instances.append(pipeline)
+            state.engine_keys.append(pipeline.name[:1].lower() or 'x')
+            state.engine_index = len(state.engine_instances) - 1
+    from .processing.handlers import _sync_active_engine_config
+    _sync_active_engine_config()
+    logger.opt(colors=True).info(f'Switched to <cyan>{pipeline.readable_name}</>')
 
 
 def get_or_build_request_pipeline(request):
-    """Build (and cache) a pipeline for a per-image engine request (websocket JSON)."""
+    """Resolve a pipeline for a per-image websocket request (lazily loaded)."""
+    manager = state.pipeline_manager
+    if manager is None:
+        return None
+
+    pipeline_name = (request.get('pipeline') or '').strip().lower() or None
+    if pipeline_name:
+        return manager.get(pipeline_name, log_loading=False)
+
     detector = (request.get('detector') or '').strip().lower() or None
     recognizer = (request.get('recognizer') or '').strip().lower() or None
     unified = (request.get('unified') or (request.get('engine') or '')).strip().lower() or None
-    language = (request.get('language') or config.get_general('language'))
+    region_detector = (request.get('region_detector') or '').strip().lower() or None
 
-    key = (detector, recognizer, unified, language)
-    with _request_pipelines_lock:
-        if key not in _request_pipelines:
-            _request_pipelines[key] = build_pipeline(
-                detector, recognizer, unified, config.get_engine,
-                language,
-                config.get_general('crop_padding_mode'),
-                config.get_general('crop_padding_ratio'),
-            )
-        return _request_pipelines[key]
+    if unified:
+        return manager.get(unified, log_loading=False)
+    if recognizer:
+        if detector:
+            if region_detector:
+                name = f'{region_detector}+{detector}+{recognizer}'
+                descriptor = manager.resolve(name)
+                if descriptor is None:
+                    from .pipeline_manager import PipelineDescriptor
+                    descriptor = PipelineDescriptor(name, detector=detector, recognizer=recognizer,
+                                                    region_detector=region_detector)
+                    return manager.build(descriptor, log_loading=False)
+                return manager.get(name, log_loading=False)
+            return manager.get(f'{detector}+{recognizer}', log_loading=False)
+        return manager.get(recognizer, log_loading=False)
+    return None
+
+
+def _merge_request_settings(pipeline, request):
+    """Request > pipeline settings merge; None when the request has no settings."""
+    layer = request_settings_layer(request)
+    if not layer:
+        return None
+    from .pipeline.settings import merge_settings
+    return merge_settings(pipeline.settings.values, request_layer=layer)
+
+
+def request_settings_layer(request):
+    """Layerable settings carried by a websocket request (validated later)."""
+    layer = {}
+    for key, value in (request or {}).items():
+        if key in ('type', 'image', 'pipeline', 'detector', 'recognizer', 'unified', 'engine', 'region_detector', 'action'):
+            continue
+        layer[key] = value
+    return layer
 
 
 def user_input_thread_run():
+    """Interactive pipeline picker over stdin (replaces single-letter switching)."""
     if sys.platform == 'win32':
-        import msvcrt
-        get_single_keypress = lambda: msvcrt.getwch()
-    else:
-        import select
-        import termios
-        try:
-            termios.tcgetattr(sys.stdin.fileno())
-        except (termios.error, OSError, ValueError):
-            return  # no interactive terminal
-
-        def get_single_keypress():
-            fd = sys.stdin.fileno()
-            old_settings = termios.tcgetattr(fd)
-            try:
-                termios.tcsetattr(fd, termios.TCSADRAIN, termios.cbreak)
-                ready, _, _ = select.select([sys.stdin], [], [], 0.5)
-                if ready:
-                    return sys.stdin.read(1)
-            finally:
-                termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
-
-    while not state.terminated.is_set():
-        key = get_single_keypress()
-        if key is None:
-            continue
-        if key == 't' or key == 'q':
-            state.state_handlers.terminate_handler()
-        elif key == 'p':
-            state.state_handlers.pause_handler()
-        else:
-            state.state_handlers.engine_change_handler(key)
+        return  # picker requires POSIX raw mode; Windows keeps tray/hotkey switching
+    from .processing.picker import run_picker_loop
+    run_picker_loop(state.pipeline_manager, apply_pipeline, lambda: not state.terminated.is_set())
 
 
 def tray_user_input_thread_run(log_buffer):
@@ -256,7 +210,10 @@ def tray_user_input_thread_run(log_buffer):
         if command == 'terminate':
             state.state_handlers.terminate_handler()
         elif command == 'change_engine':
-            state.state_handlers.engine_change_handler('s' if payload is None else payload, notify=False)
+            if isinstance(payload, str):
+                apply_pipeline(payload)
+            else:
+                state.state_handlers.engine_change_handler('s' if payload is None else payload, notify=False)
         elif command == 'toggle_pause':
             state.state_handlers.pause_handler(notify=False)
         elif command == 'capture':
@@ -291,7 +248,22 @@ def run():
         state.tray_command_queue = multiprocessing.Queue()
 
     if config.get_general('list_engines'):
-        list_engines()
+        list_engines(strict=bool(config.get_general('strict')))
+        return
+    if config.get_general('list_pipelines'):
+        from .pipeline_manager import PipelineManager
+        manager = PipelineManager()
+        known = manager.known_pipelines()
+        loaded = manager.loaded()
+        print(f'\nKnown pipelines ({len(known)}):')
+        for name, descriptor in sorted(known.items()):
+            marks = []
+            if name in loaded:
+                marks.append('loaded')
+            if descriptor.named:
+                marks.append('named')
+            mark = f' [{", ".join(marks)}]' if marks else ''
+            print(f'  {name:<28} {descriptor.readable_name()[:44]:<46}{mark}')
         return
 
     if state.is_bundled:
@@ -442,7 +414,19 @@ def run():
     except Exception:
         state.notifier = None
 
-    engine_instances, engine_keys = load_engines()
+    from .pipeline_manager import PipelineManager
+    from .pipeline.settings import LAYERABLE_DEFAULTS
+    global_settings = {key: config.get_general(key) for key in LAYERABLE_DEFAULTS if config.get_general(key) is not None}
+    state.pipeline_manager = PipelineManager(global_settings)
+
+    preload_overrides = None
+    cli_pipeline = config.get_general('pipeline')
+    if cli_pipeline:
+        preload_overrides = [cli_pipeline]
+    elif config.get_general('preload'):
+        preload_overrides = [e.strip() for e in str(config.get_general('preload')).split(',') if e.strip()]
+    engine_instances = state.pipeline_manager.preload(preload_overrides)
+    engine_keys = [p.name[:1].lower() or 'x' for p in engine_instances]
     state.engine_instances = engine_instances
     state.engine_keys = engine_keys
 
@@ -451,7 +435,7 @@ def run():
     if len(engine_keys) == 0:
         exit_with_error('No engines available! (run neocr --list-engines to see all supported engines and their requirements)')
 
-    default_engine_setting = (config.get_general('engine') or '').strip().lower()
+    default_engine_setting = (config.get_general('engine') or '').strip().lower() or cli_pipeline
     secondary_engine_setting = (config.get_general('engine_secondary') or '').strip().lower()
     engine_index = 0
     engine_index_2 = -1
@@ -481,8 +465,15 @@ def run():
             logger.info('Starting tray icon')
         is_screenshot_thread = isinstance(state.screenshot_thread, ScreenshotThread) if state.screenshot_thread else False
         is_obs_screenshot_thread = isinstance(state.screenshot_thread, OBSScreenshotThread) if state.screenshot_thread else False
-        engine_names = [p.readable_name for p in engine_instances]
-        start_full_tray(state.tray_result_queue, state.tray_command_queue, engine_names, state.engine_index, state.paused.is_set(), is_screenshot_thread, is_obs_screenshot_thread)
+        loaded_names = {name for name in state.pipeline_manager.loaded()} if state.pipeline_manager else set()
+        active_name = engine_instances[state.engine_index].name if engine_instances else ''
+        # named sections first, then everything else known; mark residency for lazy loading
+        entries = []
+        for name in state.pipeline_manager.pipeline_sections():
+            entries.append((name, name in loaded_names))
+        for name in sorted((n for n in state.pipeline_manager.known_pipelines() if n not in state.pipeline_manager.pipeline_sections())):
+            entries.append((name, name in loaded_names))
+        start_full_tray(state.tray_result_queue, state.tray_command_queue, entries, active_name, state.paused.is_set(), is_screenshot_thread, is_obs_screenshot_thread)
         if not state.is_bundled:
             threading.Thread(target=tray_user_input_thread_run, args=(log_buffer,), daemon=True).start()
 
@@ -553,6 +544,7 @@ def run():
         auto_pause = True
         notify = False
         request_config = None
+        request_settings = None
 
         if process_queue:
             try:
@@ -564,6 +556,9 @@ def run():
                         logger.warning('Ignoring request: requested engine configuration is not available')
                         continue
                     request_config = pipeline
+                    request_settings_obj = _merge_request_settings(pipeline, request)
+                    if request_settings_obj is not None:
+                        request_settings = request_settings_obj
                 else:
                     img, is_screen_capture, screen_capture_properties = item
                 if not state.screen_capture_periodic and is_screen_capture:
@@ -586,7 +581,7 @@ def run():
                     skip_waiting = True
 
         if img is not None:
-            state.output_result(img, screen_capture_properties, filter_text, auto_pause, notify, request_config=request_config)
+            state.output_result(img, screen_capture_properties, filter_text, auto_pause, notify, request_config=request_config, request_settings=request_settings)
             if isinstance(img, Path) and delete_images:
                 Path.unlink(img)
 

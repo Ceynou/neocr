@@ -27,6 +27,7 @@ from .data_types import (
     Word,
     RecognitionData,
 )
+from .settings import Settings, LAYERABLE_DEFAULTS, merge_settings, model_settings_layer
 from .utils import contact_pad_boxes, input_to_pil_image, merge_bounding_boxes
 
 
@@ -39,11 +40,16 @@ class OcrPipeline:
     the full image is passed as a single crop.
     """
 
-    def __init__(self, detector=None, recognizer=None, unified=None, language: str = 'ja', name_override: Optional[str] = None):
+    def __init__(self, detector=None, recognizer=None, unified=None, language: str = 'ja',
+                 name_override: Optional[str] = None, settings: Optional[Settings] = None,
+                 model_layers: Optional[List[dict]] = None, region_detector=None):
         self.detector = detector
         self.recognizer = recognizer
         self.unified = unified
+        self.region_detector = region_detector
         self.language = language
+        self.model_layers = model_layers or []
+        self.settings = settings or merge_settings({'language': language}, model_layers=self.model_layers)
 
         if unified is not None:
             self.name = name_override or unified.name
@@ -53,17 +59,158 @@ class OcrPipeline:
             self.capabilities = unified.capabilities
             self.available = unified.available
         else:
-            det_name = detector.readable_name if detector else 'full image'
-            rec_name = recognizer.readable_name if recognizer else 'no recognizer'
-            self.name = name_override or '+'.join(n for n in (
-                (detector.name if detector else None),
-                (recognizer.name if recognizer else None),
-            ) if n)
-            self.readable_name = f'{det_name} + {rec_name}'
-            self.local = all(e.local for e in (detector, recognizer) if e is not None)
-            self.threading_support = all(e.threading_support for e in (detector, recognizer) if e is not None)
-            self.capabilities = self._merged_capabilities(detector, recognizer)
-            self.available = bool((detector is None or detector.available) and (recognizer is not None and recognizer.available))
+            if region_detector is not None:
+                self._validate_cascade(region_detector, detector)
+                self.name = name_override or '+'.join(n for n in (
+                    region_detector.name, detector.name if detector else None,
+                    recognizer.name if recognizer else None) if n)
+                self.readable_name = f'{region_detector.readable_name} → ' + (f'{detector.readable_name} + {recognizer.readable_name}' if detector else recognizer.readable_name)
+                self.local = all(e.local for e in (region_detector, detector, recognizer) if e is not None)
+                self.threading_support = all(e.threading_support for e in (region_detector, detector, recognizer) if e is not None)
+                self.capabilities = self._cascade_capabilities(region_detector, detector, recognizer)
+                self.available = bool((detector is None or detector.available) and (recognizer is not None and recognizer.available) and region_detector.available)
+                self.region_metadata = {}
+            else:
+                det_name = detector.readable_name if detector else 'full image'
+                rec_name = recognizer.readable_name if recognizer else 'no recognizer'
+                self.name = name_override or '+'.join(n for n in (
+                    (detector.name if detector else None),
+                    (recognizer.name if recognizer else None),
+                ) if n)
+                self.readable_name = f'{det_name} + {rec_name}'
+                self.local = all(e.local for e in (detector, recognizer) if e is not None)
+                self.threading_support = all(e.threading_support for e in (detector, recognizer) if e is not None)
+                self.capabilities = self._merged_capabilities(detector, recognizer)
+                self.available = bool((detector is None or detector.available) and (recognizer is not None and recognizer.available))
+
+    @staticmethod
+    def _validate_cascade(region_detector, detector):
+        if detector is None:
+            raise ValueError('region_detector requires a line detector (docs/specs/detector-cascades.md §1)')
+        if getattr(region_detector, 'detection_granularity', 'line') != 'region':
+            logger.warning(f'{region_detector.readable_name} is a line-level detector; using it as region detector wastes its line output')
+        if getattr(detector, 'detection_granularity', 'line') == 'region':
+            raise ValueError(f'{detector.readable_name} is a region-level detector and cannot serve as the line detector in a cascade')
+
+    @staticmethod
+    def _cascade_capabilities(region_detector, detector, recognizer) -> EngineCapabilities:
+        rec_caps = recognizer.capabilities if recognizer is not None else None
+        det_caps = detector.capabilities if detector is not None else None
+        reg_caps = region_detector.capabilities
+        return EngineCapabilities(
+            symbols=rec_caps.symbols if rec_caps else False,
+            symbol_bounding_boxes=(rec_caps.symbol_bounding_boxes and det_caps.line_bounding_boxes) if rec_caps and det_caps else False,
+            words=rec_caps.words if rec_caps else False,
+            word_bounding_boxes=(rec_caps.word_bounding_boxes and det_caps.line_bounding_boxes) if rec_caps and det_caps else False,
+            lines=(det_caps.lines or (rec_caps.lines if rec_caps else False)) if det_caps else (rec_caps.lines if rec_caps else False),
+            line_bounding_boxes=det_caps.line_bounding_boxes if det_caps else False,
+            paragraphs=True,
+            paragraph_bounding_boxes=True,
+            masks=reg_caps.masks or (det_caps.masks if det_caps else False),
+            classes=reg_caps.classes,
+            detection_confidence=reg_caps.detection_confidence or (det_caps.detection_confidence if det_caps else False),
+            recognition_confidence=rec_caps.recognition_confidence if rec_caps else False,
+        )
+
+    def _run_cascade(self, img: Image.Image) -> 'OcrDetectionResult':
+        """
+        Region detector → padded region crops → line detector per region →
+        global coordinate mapping (docs/specs/detector-cascades.md §2).
+        """
+        from .data_types import ImageProperties, OcrDetectionResult
+        import numpy as np
+
+        width, height = img.size
+        region_result = self.region_detector.detect_bboxes(img)
+        regions = region_result.detections
+        if not regions:
+            return OcrDetectionResult(image_properties=ImageProperties(width=width, height=height), detections=[])
+
+        boxes = []
+        for d in regions:
+            xs = [p[0] for p in d.polygon] if d.polygon else [d.bounding_box.left * width, d.bounding_box.right * width]
+            ys = [p[1] for p in d.polygon] if d.polygon else [d.bounding_box.top * height, d.bounding_box.bottom * height]
+            boxes.append([min(xs), min(ys), max(xs), max(ys)])
+        padded = contact_pad_boxes(boxes, width, height, self.settings.crop_padding_ratio) \
+            if self.settings.crop_padding_mode == 'contact' else boxes
+
+        detections = []
+        for i, (region, pad_box) in enumerate(zip(regions, padded)):
+            x1, y1, x2, y2 = [int(v) for v in pad_box]
+            x1, y1 = max(0, x1), max(0, y1)
+            x2, y2 = min(width, x2), min(height, y2)
+            if x2 <= x1 or y2 <= y1:
+                x1, y1, x2, y2 = [int(v) for v in boxes[i]]
+            crop = img.crop((x1, y1, x2, y2))
+            line_result = self.detector.detect_bboxes(crop)
+            region_lines = line_result.detections
+
+            mapped = []
+            for d in region_lines:
+                new_polygon = None
+                if d.polygon:
+                    new_polygon = [[px + x1, py + y1] for px, py in d.polygon]
+                    gx1 = min(p[0] for p in new_polygon)
+                    gy1 = min(p[1] for p in new_polygon)
+                    gx2 = max(p[0] for p in new_polygon)
+                    gy2 = max(p[1] for p in new_polygon)
+                    outside = ((min(gx2, x2) - max(gx1, x1)) * (min(gy2, y2) - max(gy1, y1)))
+                    area = max((gx2 - gx1) * (gy2 - gy1), 1e-6)
+                    if outside / area < 0.8:
+                        # clamp detections spilling beyond the padded region
+                        new_polygon = self._clamp_polygon(new_polygon, x1, y1, x2, y2)
+                new_bbox = BoundingBox(
+                    center_x=d.bounding_box.center_x * (x2 - x1) / width * 1 + x1 / width,
+                    center_y=d.bounding_box.center_y * (y2 - y1) / height * 1 + y1 / height,
+                    width=d.bounding_box.width * (x2 - x1) / width,
+                    height=d.bounding_box.height * (y2 - y1) / height,
+                )
+                if new_polygon:
+                    gx1 = min(p[0] for p in new_polygon) / width
+                    gy1 = min(p[1] for p in new_polygon) / height
+                    gx2 = max(p[0] for p in new_polygon) / width
+                    gy2 = max(p[1] for p in new_polygon) / height
+                    new_bbox = BoundingBox(center_x=(gx1 + gx2) / 2, center_y=(gy1 + gy2) / 2,
+                                           width=gx2 - gx1, height=gy2 - gy1)
+                mapped.append(DetectionData(
+                    bounding_box=new_bbox,
+                    polygon=new_polygon,
+                    confidence=d.confidence,
+                    group_id=i,
+                    line_id=d.line_id if d.line_id is not None else None,
+                    is_vertical=d.is_vertical,
+                    crop=d.crop,
+                    metadata={**(d.metadata or {}), 'subgroup': d.group_id},
+                ))
+
+            if mapped:
+                detections.extend(mapped)
+            else:
+                # empty region: emit the padded region as a single detection crop
+                detections.append(DetectionData(
+                    bounding_box=region.bounding_box,
+                    polygon=[[float(x1), float(y1)], [float(x2), float(y1)], [float(x2), float(y2)], [float(x1), float(y2)]],
+                    class_label=region.class_label,
+                    class_index=region.class_index,
+                    confidence=region.confidence,
+                    group_id=i,
+                    is_vertical=region.is_vertical,
+                    metadata={'empty_region': True},
+                ))
+
+        self.region_metadata = {
+            i: {'class_label': d.class_label, 'class_index': d.class_index,
+                'confidence': d.confidence, 'polygon': d.polygon}
+            for i, d in enumerate(regions)
+        }
+        return OcrDetectionResult(
+            image_properties=ImageProperties(width=width, height=height),
+            detections=detections,
+        )
+
+    @staticmethod
+    def _clamp_polygon(polygon, x1, y1, x2, y2):
+        return [[min(max(px, x1), x2), min(max(py, y1), y2)] for px, py in polygon]
 
     @staticmethod
     def _merged_capabilities(detector, recognizer) -> EngineCapabilities:
@@ -115,7 +262,10 @@ class OcrPipeline:
         try:
             if self.detector is None:
                 return self._recognize_whole_image(img)
-            detection_result = self.detector.detect_bboxes(img)
+            if self.region_detector is not None:
+                detection_result = self._run_cascade(img)
+            else:
+                detection_result = self.detector.detect_bboxes(img)
             detections = detection_result.detections
             detections = self._sort_detections(detections)
             crops = self._make_crops(img, detections)
@@ -154,8 +304,8 @@ class OcrPipeline:
         crops = []
         boxes = [d.polygon_to_xyxy() if hasattr(d, 'polygon_to_xyxy') else None for d in detections]
         polys = [d.polygon for d in detections]
-        pad_mode = getattr(self, 'crop_padding_mode', 'contact')
-        pad_ratio = getattr(self, 'crop_padding_ratio', 0.3)
+        pad_mode = self.settings.crop_padding_mode
+        pad_ratio = self.settings.crop_padding_ratio
         padded = None
         if pad_mode != 'none' and all(p is not None for p in polys):
             xyxys = []
@@ -247,8 +397,11 @@ class OcrPipeline:
             )
             para_groups.setdefault(paragraph_key[key], []).append(line)
 
+        region_metadata = getattr(self, 'region_metadata', {})
         for group, lines in para_groups.items():
             paragraph = Paragraph(bounding_box=merge_bounding_boxes(lines), lines=lines)
+            if group in region_metadata:
+                paragraph.detection_metadata = region_metadata[group]
             paragraphs.append(paragraph)
 
         return OcrResult(
@@ -259,13 +412,16 @@ class OcrPipeline:
 
 
 def build_pipeline(detector_name: Optional[str], recognizer_name: Optional[str], unified_name: Optional[str],
-                   config_getter=None, language: str = 'ja', crop_padding_mode: str = 'contact',
-                   crop_padding_ratio: float = 0.3, log_loading: bool = True) -> Optional[OcrPipeline]:
+                   config_getter=None, language: str = 'ja', log_loading: bool = True,
+                   global_settings: Optional[dict] = None, pipeline_settings: Optional[dict] = None,
+                   pipeline_name: str = '', region_detector_name: Optional[str] = None) -> Optional[OcrPipeline]:
     """
     Build an OcrPipeline from engine names using the auto-registry.
 
     `config_getter(section)` returns the config dict for an engine section.
     Engines whose __init__ accepts a `language` parameter receive it.
+    Settings resolve through the layered merge (docs/specs/settings-layering.md):
+    global <- model SETTING_OVERRIDES <- pipeline section.
     """
     from ..engines.registry import get_engine_class
 
@@ -280,6 +436,13 @@ def build_pipeline(detector_name: Optional[str], recognizer_name: Optional[str],
     unified = None
     detector = None
     recognizer = None
+    region_detector = None
+    model_layers = []
+
+    def register_layer(engine_class, config):
+        layer = model_settings_layer(engine_class, config)
+        if layer:
+            model_layers.append(layer)
 
     if unified_name:
         cls = get_engine_class(unified_name, 'unified')
@@ -289,7 +452,17 @@ def build_pipeline(detector_name: Optional[str], recognizer_name: Optional[str],
         if log_loading:
             logger.info(f'Loading unified engine {unified_name}')
         unified = instantiate(cls, cls.config_entry or cls.name)
+        register_layer(cls, config_getter(cls.config_entry or cls.name) if config_getter else {})
     else:
+        if region_detector_name:
+            cls = get_engine_class(region_detector_name, 'detector')
+            if cls is None:
+                logger.error(f'Unknown region detector: {region_detector_name}')
+                return None
+            if log_loading:
+                logger.info(f'Loading region detector {region_detector_name}')
+            region_detector = instantiate(cls, cls.config_entry or cls.name)
+            register_layer(cls, config_getter(cls.config_entry or cls.name) if config_getter else {})
         if detector_name:
             cls = get_engine_class(detector_name, 'detector')
             if cls is None:
@@ -298,6 +471,7 @@ def build_pipeline(detector_name: Optional[str], recognizer_name: Optional[str],
             if log_loading:
                 logger.info(f'Loading detector {detector_name}')
             detector = instantiate(cls, cls.config_entry or cls.name)
+            register_layer(cls, config_getter(cls.config_entry or cls.name) if config_getter else {})
         if recognizer_name:
             cls = get_engine_class(recognizer_name, 'recognizer')
             if cls is None:
@@ -306,10 +480,17 @@ def build_pipeline(detector_name: Optional[str], recognizer_name: Optional[str],
             if log_loading:
                 logger.info(f'Loading recognizer {recognizer_name}')
             recognizer = instantiate(cls, cls.config_entry or cls.name)
+            register_layer(cls, config_getter(cls.config_entry or cls.name) if config_getter else {})
 
-    pipeline = OcrPipeline(detector=detector, recognizer=recognizer, unified=unified, language=language)
-    pipeline.crop_padding_mode = crop_padding_mode
-    pipeline.crop_padding_ratio = crop_padding_ratio
+    settings = merge_settings(
+        {**({'language': language} if language else {}), **(global_settings or {})},
+        model_layers=model_layers,
+        pipeline_layer=pipeline_settings,
+        pipeline_name=pipeline_name,
+    )
+    pipeline = OcrPipeline(detector=detector, recognizer=recognizer, unified=unified,
+                           language=settings.language, name_override=pipeline_name or None,
+                           settings=settings, model_layers=model_layers, region_detector=region_detector)
     if log_loading:
-        logger.info(f'Pipeline ready: {pipeline.readable_name} | {pipeline.capabilities.readable()} | languages: {language}')
+        logger.info(f'Pipeline ready: {pipeline.name} ({pipeline.readable_name}) | {pipeline.capabilities.readable()} | languages: {settings.language}')
     return pipeline

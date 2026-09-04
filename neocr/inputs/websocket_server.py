@@ -18,6 +18,24 @@ def _engine_info(engine_class):
     from dataclasses import asdict
 
     capabilities = getattr(engine_class, 'capabilities', None)
+    params = {}
+    for param in (getattr(engine_class, 'PARAMS', None) or []):
+        params[param.name] = {
+            'type': param.type.__name__,
+            'default': param.default,
+            'choices': param.choices.values if param.choices else None,
+            'min': param.min,
+            'max': param.max,
+            'help': param.help,
+        }
+    family = getattr(engine_class, '_family_for_payload', None)
+    variants = None
+    if family is not None:
+        variants = [
+            {'filename': s.filename, 'repo_id': s.repo_id, 'url': s.url,
+             'backend': s.backend, 'precision': s.precision, 'size': s.size, 'variant': s.variant}
+            for s in family.specs
+        ]
     return {
         'readable_name': getattr(engine_class, 'readable_name', ''),
         'languages': getattr(engine_class, 'languages', []),
@@ -25,13 +43,16 @@ def _engine_info(engine_class):
         'local': getattr(engine_class, 'local', True),
         'capabilities': asdict(capabilities) if capabilities is not None else None,
         'requirements': getattr(engine_class, 'requirements', []),
+        'params': params,
+        'setting_overrides': list(getattr(engine_class, 'SETTING_OVERRIDES', None) or []),
+        'variants': variants,
     }
 
 
 def build_config_payload():
     from ..engines.registry import AVAILABLE_DETECTORS, AVAILABLE_RECOGNIZERS, AVAILABLE_UNIFIED
 
-    return {
+    payload = {
         'type': 'config',
         'engines': {
             'detectors': {name: _engine_info(cls) for name, cls in AVAILABLE_DETECTORS.items()},
@@ -41,6 +62,29 @@ def build_config_payload():
         'active': getattr(state, 'active_engine_config', None),
         'language': getattr(state, 'language', None),
     }
+
+    manager = getattr(state, 'pipeline_manager', None)
+    if manager is not None:
+        from ..pipeline.settings import LAYERABLE_DEFAULTS, NORMALIZATION_PRESETS
+        loaded = manager.loaded()
+        pipelines = {}
+        for name, descriptor in manager.known_pipelines().items():
+            pipelines[name] = {
+                'readable_name': descriptor.readable_name(),
+                'engines': {
+                    'detector': descriptor.detector,
+                    'recognizer': descriptor.recognizer,
+                    'unified': descriptor.unified,
+                    'region_detector': descriptor.region_detector,
+                },
+                'settings': descriptor.settings,
+                'named': descriptor.named,
+                'resident': name in loaded,
+            }
+        payload['pipelines'] = pipelines
+        payload['settings_catalog'] = dict(LAYERABLE_DEFAULTS)
+        payload['normalization_presets'] = dict(NORMALIZATION_PRESETS)
+    return payload
 
 
 class WebsocketServerThread(threading.Thread):
@@ -74,7 +118,8 @@ class WebsocketServerThread(threading.Thread):
                 if isinstance(image, str):
                     try:
                         img_bytes = base64.b64decode(image)
-                        request_config = {key: frame[key] for key in ('detector', 'recognizer', 'unified', 'language') if key in frame}
+                        request_config = {key: value for key, value in frame.items()
+                                          if key not in ('type', 'image', 'action')}
                         state.image_queue.put((img_bytes, False, None, request_config))
                         accepted = True
                     except Exception:

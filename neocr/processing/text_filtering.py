@@ -10,14 +10,16 @@ from ..pipeline.data_types import BoundingBox, Line, OcrResult, Paragraph
 
 
 class TextFiltering:
-    def __init__(self):
-        self.language = config.get_general('language')
-        self.json_output = config.get_general('output_format') == 'json'
+    def __init__(self, settings=None):
+        from ..pipeline.settings import Settings
+        settings = settings or Settings()
+        self.language = settings.language
+        self.json_output = settings.output_format == 'json'
         self.frame_stabilization = 0 if config.get_general('screen_capture_delay_seconds') == -1 else config.get_general('screen_capture_frame_stabilization')
         self.line_recovery = not self.json_output and config.get_general('screen_capture_line_recovery')
-        self.furigana_filter = config.get_general('furigana_filter')
-        self.merge_close_paragraphs = config.get_general('merge_close_paragraphs')
-        self.support_center_aligned_text = config.get_general('support_center_aligned_text')
+        self.furigana_filter = settings.furigana_filter
+        self.merge_close_paragraphs = settings.merge_close_paragraphs
+        self.support_center_aligned_text = settings.support_center_aligned_text
         self.debug_filtering = config.get_general('uwu')
         self.last_frame_data = (None, None)
         self.last_last_frame_data = (None, None)

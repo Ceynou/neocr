@@ -127,8 +127,8 @@ def quad_to_bounding_box(x1, y1, x2, y2, x3, y3, x4, y4, img_width=None, img_hei
     if img_width and img_height:
         x1, x2, x3, x4 = x1 / img_width, x2 / img_width, x3 / img_width, x4 / img_width
         y1, y2, y3, y4 = y1 / img_height, y2 / img_height, y3 / img_height, y4 / img_height
-    cx = (x1 + x2 + x3 + x4) / 4
-    cy = (y1 + y2 + y3 + y4) / 4
+    cx = float((x1 + x2 + x3 + x4) / 4)
+    cy = float((y1 + y2 + y3 + y4) / 4)
     width1 = sqrt((x2 - x1) ** 2 + (y2 - y1) ** 2)
     width2 = sqrt((x3 - x4) ** 2 + (y3 - y4) ** 2)
     height1 = sqrt((x4 - x1) ** 2 + (y4 - y1) ** 2)
@@ -139,9 +139,9 @@ def quad_to_bounding_box(x1, y1, x2, y2, x3, y3, x4, y4, img_width=None, img_hei
     return BoundingBox(
         center_x=cx,
         center_y=cy,
-        width=(width1 + width2) / 2,
-        height=(height1 + height2) / 2,
-        rotation_z=rotation_z
+        width=float((width1 + width2) / 2),
+        height=float((height1 + height2) / 2),
+        rotation_z=float(rotation_z)
     )
 
 
@@ -154,10 +154,10 @@ def rectangle_to_bounding_box(x1, y1, x2, y2, img_width=None, img_height=None) -
     if img_width and img_height:
         x1, x2 = x1 / img_width, x2 / img_width
         y1, y2 = y1 / img_height, y2 / img_height
-    width = abs(x2 - x1)
-    height = abs(y2 - y1)
-    center_x = min(x1, x2) + width / 2
-    center_y = min(y1, y2) + height / 2
+    width = float(abs(x2 - x1))
+    height = float(abs(y2 - y1))
+    center_x = float(min(x1, x2) + width / 2)
+    center_y = float(min(y1, y2) + height / 2)
     return BoundingBox(center_x=center_x, center_y=center_y, width=width, height=height)
 
 

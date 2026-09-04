@@ -149,7 +149,7 @@ class OcrPipeline:
             for d in region_lines:
                 new_polygon = None
                 if d.polygon:
-                    new_polygon = [[px + x1, py + y1] for px, py in d.polygon]
+                    new_polygon = [[float(px + x1), float(py + y1)] for px, py in d.polygon]
                     gx1 = min(p[0] for p in new_polygon)
                     gy1 = min(p[1] for p in new_polygon)
                     gx2 = max(p[0] for p in new_polygon)
@@ -160,18 +160,18 @@ class OcrPipeline:
                         # clamp detections spilling beyond the padded region
                         new_polygon = self._clamp_polygon(new_polygon, x1, y1, x2, y2)
                 new_bbox = BoundingBox(
-                    center_x=d.bounding_box.center_x * (x2 - x1) / width * 1 + x1 / width,
-                    center_y=d.bounding_box.center_y * (y2 - y1) / height * 1 + y1 / height,
-                    width=d.bounding_box.width * (x2 - x1) / width,
-                    height=d.bounding_box.height * (y2 - y1) / height,
+                    center_x=float(d.bounding_box.center_x * (x2 - x1) + x1) / width,
+                    center_y=float(d.bounding_box.center_y * (y2 - y1) + y1) / height,
+                    width=float(d.bounding_box.width * (x2 - x1) / width),
+                    height=float(d.bounding_box.height * (y2 - y1) / height),
                 )
                 if new_polygon:
                     gx1 = min(p[0] for p in new_polygon) / width
                     gy1 = min(p[1] for p in new_polygon) / height
                     gx2 = max(p[0] for p in new_polygon) / width
                     gy2 = max(p[1] for p in new_polygon) / height
-                    new_bbox = BoundingBox(center_x=(gx1 + gx2) / 2, center_y=(gy1 + gy2) / 2,
-                                           width=gx2 - gx1, height=gy2 - gy1)
+                    new_bbox = BoundingBox(center_x=float((gx1 + gx2) / 2), center_y=float((gy1 + gy2) / 2),
+                                           width=float(gx2 - gx1), height=float(gy2 - gy1))
                 mapped.append(DetectionData(
                     bounding_box=new_bbox,
                     polygon=new_polygon,

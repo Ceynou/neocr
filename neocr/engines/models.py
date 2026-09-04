@@ -178,12 +178,18 @@ def select_spec(family: ModelFamily, engine_name: str, config: Optional[Dict] = 
     backend = config.get('backend')
     precision = config.get('precision')
 
-    # 1. explicit selection wins outright
+    # 1. explicit selection wins outright (variant narrows by size when both given)
     if variant:
-        spec = family.by_variant(variant)
-        if spec is None:
+        specs = [s for s in family.specs if s.variant == variant]
+        if not specs:
             raise ValueError(f'Unknown variant "{variant}" for {engine_name}, available: {family.variants()}')
-        return spec
+        if size:
+            narrowed = [s for s in specs if s.size == size]
+            if not narrowed:
+                logger.warning(f'No {variant} variant for size "{size}" in {engine_name}; using variant alone')
+            else:
+                specs = narrowed
+        return specs[0]
     if backend or precision:
         spec = family.by_backend(backend or '', precision=precision, size=size)
         if spec is not None:

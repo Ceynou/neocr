@@ -25,6 +25,15 @@ from .text_filtering import TextFiltering
 is_wayland = sys.platform == 'linux' and 'wayland' in os.environ.get('XDG_SESSION_TYPE', '')
 
 
+def _json_default(obj):
+    import numpy as np
+    if isinstance(obj, np.generic):
+        return obj.item()
+    if isinstance(obj, np.ndarray):
+        return obj.tolist()
+    raise TypeError(f'Object of type {obj.__class__.__name__} is not JSON serializable')
+
+
 def are_images_identical(img1, img2):
     if None in (img1, img2):
         return False
@@ -373,7 +382,7 @@ class OutputResult:
             output_text = self._post_process(result_data_text, settings)
 
         if settings.output_format == 'json':
-            output_string = json.dumps(asdict(result_data), ensure_ascii=False)
+            output_string = json.dumps(asdict(result_data), ensure_ascii=False, default=_json_default)
         else:
             output_string = output_text
 

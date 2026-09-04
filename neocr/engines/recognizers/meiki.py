@@ -318,10 +318,10 @@ class MeikiRecognizer(BaseRecognizer):
         symbols = []
         for c in accepted:
             box = BoundingBox(
-                center_x=(c['x1'] + c['x2']) / 2,
-                center_y=(c['y1'] + c['y2']) / 2,
-                width=max(0.0, c['x2'] - c['x1']),
-                height=max(0.0, c['y2'] - c['y1']),
+                center_x=float((c['x1'] + c['x2']) / 2),
+                center_y=float((c['y1'] + c['y2']) / 2),
+                width=float(max(0.0, c['x2'] - c['x1'])),
+                height=float(max(0.0, c['y2'] - c['y1'])),
             )
             symbols.append(Symbol(text=c['char'], bounding_box=box))
 

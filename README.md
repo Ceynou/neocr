@@ -121,6 +121,36 @@ neocr 2.0 introduces a modular architecture: **any text detector can be paired w
 - Azure Document Intelligence - You need to specify an api key and an endpoint in the config file → Terminal: install with `pip install "neocr[azure]"`, key: `v`
 - OCRSpace - You need to specify an api key in the config file. → Terminal key: `o`
 
+## Pipelines (2.1)
+
+Any detector pairs with any recognizer; a pipeline is either a pair, a
+unified engine, or a cascade (`region_detector` + `detector` +
+`recognizer`, e.g. AnimeText YOLO regions → Comic Text Detector lines →
+Hayai recognition). Define named pipelines in the config:
+
+```ini
+[pipeline.manga]
+detector = ctd
+recognizer = manga_ocr
+preload = true
+
+[pipeline.manga_x]
+region_detector = animetext
+detector = ctd
+recognizer = hayai
+normalization_nfkc = true
+```
+
+Pipelines not preloaded are available on demand from the terminal picker
+(any keypress), the tray menu, `neocr --pipeline <name>` or websocket
+requests (`{"type": "ocr", "pipeline": "manga", "image": ...}` — requests
+may also override any layerable setting). `neocr --list-pipelines` lists
+everything with composed capabilities. Settings resolve as
+request > pipeline > model > global, and model parameters are declared in
+a typed schema surfaced by `neocr --list-engines`, the config editor and
+the websocket config payload. Model runtimes (torch / onnx fp32-fp16-int8
+/ tflite) are selected per engine or via a global `backend_preference`.
+
 ## Adding new engines
 
 Engines are plain Python modules dropped into `neocr/engines/detectors/`, `neocr/engines/recognizers/` or `neocr/engines/unified/`; they are discovered automatically by duck-typing (no registration lists, no forced inheritance):

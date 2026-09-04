@@ -78,11 +78,11 @@ class AnimeTextYoloDetector(UltralyticsDetectorMixin, BaseDetector):
         recognition_confidence=False,
     )
     PARAMS = [
-        Param('size', choices=Choice([f'yolo12{s}' for s in _ANIMETEXT_SIZES]), default='yolo12s',
+        Param('size', choices=Choice([f'yolo12{s}' for s in _ANIMETEXT_SIZES]), default='yolo12m',
               help='Model size (speed/accuracy tradeoff)'),
         Param('variant', choices=Choice(['pt', 'onnx']), default='pt', help='Model backend variant'),
-        Param('conf_threshold', float, default=0.25, min=0.0, max=1.0, help='Confidence threshold'),
-        Param('iou', float, default=0.7, min=0.0, max=1.0, help='NMS IoU threshold'),
+        Param('conf_threshold', float, default=0.1, min=0.0, max=1.0, help='Confidence threshold'),
+        Param('iou', float, default=0.35, min=0.0, max=1.0, help='NMS IoU threshold'),
         Param('max_det', int, default=300, min=1, help='Max detections per image'),
         Param('agnostic_nms', bool, default=False, help='Class-agnostic NMS'),
         Param('imgsz', int, default=1024, min=64, max=4096, help='Inference image size'),

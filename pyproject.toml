@@ -74,8 +74,7 @@ manga-ocr = [
 
 manga-ocr-tflite = [
     "tflite-runtime; platform_system != 'Windows'",
-    "tensorflow; platform_system == 'Windows'",
-    "jaconv"
+    "tensorflow; platform_system == 'Windows'"
 ]
 
 ctd = [

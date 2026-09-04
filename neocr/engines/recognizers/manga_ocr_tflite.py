@@ -107,11 +107,6 @@ class MangaOcrTfliteRecognizer(BaseRecognizer):
 
     def __init__(self, config: Optional[dict] = None, language: str = 'ja'):
         params = resolve_params(self.__class__, config)
-        try:
-            import jaconv
-        except ImportError:
-            logger.warning('jaconv not available, Manga OCR (TFLite) will not work!')
-            return
 
         try:
             encoder_path = resolve_family(MANGA_OCR_TFLITE_FAMILY, self.name, params)

@@ -84,6 +84,97 @@ class OcrPipeline:
                 self.available = bool((detector is None or detector.available) and (recognizer is not None and recognizer.available))
 
     @staticmethod
+    def _paragraph_text(p) -> str:
+        import re
+        text = ''.join((l.text or '') for l in p.lines)
+        text = text.replace('…', '...')
+        text = re.sub('[・.]{2,}', lambda x: (x.end() - x.start()) * '.', text)
+        return re.sub(r'\s+', '', text)
+
+    def _dedup_paragraphs_text(self, result: OcrResult):
+        """
+        Text-aware paragraph dedup (cascade output hygiene): for
+        overlapping paragraphs whose texts largely share characters, keep
+        the longer (more complete) read and drop the shorter one —
+        typically whole-block fallbacks vs fragmented line reads.
+        """
+        from collections import Counter
+
+        paras = result.paragraphs
+        removed = set()
+        for i in range(len(paras)):
+            if i in removed:
+                continue
+            for j in range(i + 1, len(paras)):
+                if j in removed:
+                    continue
+                b1, b2 = paras[i].bounding_box, paras[j].bounding_box
+                ix = max(0.0, min(b1.right, b2.right) - max(b1.left, b2.left))
+                iy = max(0.0, min(b1.bottom, b2.bottom) - max(b1.top, b2.top))
+                inter = ix * iy
+                if inter <= 0:
+                    continue
+                smaller = min(b1.width * b1.height, b2.width * b2.height)
+                if inter / max(smaller, 1e-9) < 0.15:
+                    continue
+                t1, t2 = self._paragraph_text(paras[i]), self._paragraph_text(paras[j])
+                if not t1 or not t2:
+                    continue
+                shorter_i = i if len(t1) <= len(t2) else j
+                longer_i = j if shorter_i == i else i
+                shorter, longer = (t1, t2) if shorter_i == i else (t2, t1)
+                common = sum((Counter(shorter) & Counter(longer)).values())
+                if not shorter or common / len(shorter) < 0.6:
+                    continue
+                if len(longer) > len(shorter):
+                    removed.add(shorter_i)
+                elif len(longer) >= 0.8 * len(shorter):
+                    # near-identical reads of the same text: keep the
+                    # non-fallback one; otherwise keep the first
+                    fb_i = (i if (paras[i].detection_metadata or {}).get('fallback') else None)
+                    fb_j = (j if (paras[j].detection_metadata or {}).get('fallback') else None)
+                    if fb_i is not None:
+                        removed.add(i)
+                    elif fb_j is not None:
+                        removed.add(j)
+                    else:
+                        removed.add(j)
+        if removed:
+            result.paragraphs = [p for k, p in enumerate(paras) if k not in removed]
+            logger.debug(f'Text dedup removed {len(removed)} overlapping paragraph(s)')
+
+    def _filter_standalone_annotations(self, result: OcrResult):
+        """
+        Drop standalone furigana/tiny annotation paragraphs that the
+        reorder-based furigana filter cannot see (no larger sibling in the
+        same paragraph): tiny height relative to the page median line
+        height and very short text. Gated by the furigana_filter setting.
+        """
+        if not self.settings.furigana_filter:
+            return
+        heights = sorted(
+            (l.bounding_box.height or 0) * (result.image_properties.height or 1)
+            for p in result.paragraphs for l in p.lines
+        )
+        if not heights:
+            return
+        median_h = heights[len(heights) // 2]
+        if median_h <= 0:
+            return
+        kept = []
+        removed = 0
+        for p in result.paragraphs:
+            text = self._paragraph_text(p)
+            para_h = max(((l.bounding_box.height or 0) for l in p.lines), default=0) * (result.image_properties.height or 1)
+            if para_h < 0.45 * median_h and len(text) <= 4:
+                removed += 1
+                continue
+            kept.append(p)
+        if removed:
+            result.paragraphs = kept
+            logger.debug(f'Annotation filter removed {removed} tiny paragraph(s)')
+
+    @staticmethod
     def _validate_cascade(region_detector, detector):
         if detector is None:
             raise ValueError('region_detector requires a line detector (docs/specs/detector-cascades.md §1)')
@@ -331,7 +422,10 @@ class OcrPipeline:
             # geometry maps back to the original frame only for assembly/output
             if trim_offset is not None:
                 self._untrim(detection_result, trim_offset, trimmed_size, original_size)
-            return self._assemble(detection_result, text_result.results)
+            assembled = self._assemble(detection_result, text_result.results)
+            self._dedup_paragraphs_text(assembled)
+            self._filter_standalone_annotations(assembled)
+            return assembled
         finally:
             if is_path:
                 img.close()
@@ -378,31 +472,36 @@ class OcrPipeline:
 
     def _make_crops(self, img: Image.Image, detections: List[DetectionData]) -> List[Image.Image]:
         crops = []
-        boxes = [d.polygon_to_xyxy() if hasattr(d, 'polygon_to_xyxy') else None for d in detections]
         polys = [d.polygon for d in detections]
         pad_mode = self.settings.crop_padding_mode
         pad_ratio = self.settings.crop_padding_ratio
+        # fallback (whole-region) detections crop their region box raw:
+        # region boxes are already generous and padding feeds overcropping
+        pad_eligible = [i for i, d in enumerate(detections)
+                        if not (d.metadata or {}).get('empty_region')]
         padded = None
-        if pad_mode != 'none' and all(p is not None for p in polys):
+        if pad_mode != 'none' and pad_eligible and all(polys[i] is not None for i in pad_eligible):
             xyxys = []
-            for p in polys:
+            for i in pad_eligible:
+                p = polys[i]
                 xs = [pt[0] for pt in p]
                 ys = [pt[1] for pt in p]
                 xyxys.append([min(xs), min(ys), max(xs), max(ys)])
             if pad_mode == 'contact':
-                padded = contact_pad_boxes(xyxys, img.size[0], img.size[1], pad_ratio)
+                padded_boxes = contact_pad_boxes(xyxys, img.size[0], img.size[1], pad_ratio)
             else:
-                padded = []
+                padded_boxes = []
                 for (x1, y1, x2, y2) in xyxys:
                     pad = min(x2 - x1, y2 - y1) * pad_ratio
-                    padded.append([max(0, x1 - pad), max(0, y1 - pad), min(img.size[0], x2 + pad), min(img.size[1], y2 + pad)])
+                    padded_boxes.append([max(0, x1 - pad), max(0, y1 - pad), min(img.size[0], x2 + pad), min(img.size[1], y2 + pad)])
+            padded = dict(zip(pad_eligible, padded_boxes))
 
         for i, d in enumerate(detections):
             if d.crop is not None:
                 import numpy as np
                 crops.append(Image.fromarray(d.crop[:, :, :3] if d.crop.ndim == 3 else d.crop))
                 continue
-            if padded is not None:
+            if padded is not None and i in padded:
                 x1, y1, x2, y2 = [int(v) for v in padded[i]]
                 x1, y1 = max(0, x1), max(0, y1)
                 x2, y2 = min(img.size[0], x2), min(img.size[1], y2)

@@ -167,6 +167,62 @@ def match_boxes(pred_boxes, gt_boxes, thresh=0.3):
     return len(ious), ious
 
 
+def evaluate_hygiene(result, img_width: int, img_height: int) -> dict:
+    """
+    Output hygiene metrics (no ground truth needed):
+    paragraph box overlaps, duplicated/near-duplicated text between
+    overlapping paragraphs, and surviving tiny annotations.
+    """
+    paragraphs = []
+    for p in result.paragraphs:
+        b = p.bounding_box
+        text = normalize_text(''.join((l.text or '') for l in p.lines))
+        paragraphs.append({
+            'box': [b.left * img_width, b.top * img_height, b.right * img_width, b.bottom * img_height],
+            'text': text,
+            'height': (b.bottom - b.top) * img_height,
+            'lines': len(p.lines),
+        })
+
+    overlap_pairs = 0
+    duplicate_pairs = 0
+    dup_examples = []
+    for i in range(len(paragraphs)):
+        for j in range(i + 1, len(paragraphs)):
+            v = box_iou(paragraphs[i]['box'], paragraphs[j]['box'])
+            if v <= 0.1:
+                continue
+            a, b = paragraphs[i]['text'], paragraphs[j]['text']
+            if not a or not b:
+                continue
+            overlap_pairs += 1
+            shorter, longer = (a, b) if len(a) <= len(b) else (b, a)
+            common = _char_overlap(shorter, longer)
+            if len(shorter) and common / len(shorter) >= 0.6:
+                duplicate_pairs += 1
+                if len(dup_examples) < 6:
+                    dup_examples.append((shorter[:20], longer[:20]))
+
+    heights = sorted(p['height'] for p in paragraphs if p['lines'])
+    median_h = heights[len(heights) // 2] if heights else 0.0
+    tiny = [p for p in paragraphs if median_h and p['height'] < 0.5 * median_h and len(p['text']) <= 8]
+    return {
+        'hygiene_overlap_pairs': overlap_pairs,
+        'hygiene_duplicate_pairs': duplicate_pairs,
+        'hygiene_dup_examples': dup_examples,
+        'hygiene_tiny': len(tiny),
+        'hygiene_tiny_texts': [p['text'] for p in tiny[:8]],
+        'paragraphs': len(paragraphs),
+    }
+
+
+def _char_overlap(a: str, b: str) -> int:
+    """Character multiset intersection size between two strings."""
+    from collections import Counter
+    ca, cb = Counter(a), Counter(b)
+    return sum((ca & cb).values())
+
+
 def evaluate_image(pipeline, image_path: Path, gt_path: Path):
     import pillow_jxl  # noqa: F401
     from PIL import Image
@@ -175,12 +231,6 @@ def evaluate_image(pipeline, image_path: Path, gt_path: Path):
     except ImportError:
         pass
 
-    img_width, img_height, gt_lines = load_ground_truth(gt_path)
-    if gt_lines is None:
-        return {'error': 'invalid ground truth', 'elapsed': 0.0}
-    gt_data_blocks = json.loads(gt_path.read_text(encoding='utf-8')).get('blocks', [])
-    if gt_lines is None:
-        return {'error': 'invalid ground truth', 'elapsed': 0.0}
     img = Image.open(image_path).convert('RGB')
 
     start = time.monotonic()
@@ -188,6 +238,16 @@ def evaluate_image(pipeline, image_path: Path, gt_path: Path):
     elapsed = time.monotonic() - start
     if not ok:
         return {'error': result, 'elapsed': elapsed}
+
+    if not gt_path.exists():
+        hygiene = evaluate_hygiene(result, *img.size)
+        hygiene['elapsed'] = elapsed
+        return hygiene
+
+    img_width, img_height, gt_lines = load_ground_truth(gt_path)
+    if gt_lines is None:
+        return {'error': 'invalid ground truth', 'elapsed': 0.0}
+    gt_data_blocks = json.loads(gt_path.read_text(encoding='utf-8')).get('blocks', [])
 
     pred_lines, fallback_count = flatten_result(result)
     matches, used_p, used_g = match_lines(pred_lines, gt_lines)
@@ -246,16 +306,27 @@ def find_test_data(paths: List[str]):
     images = []
     for candidate in candidates:
         if candidate.is_dir():
+            # a directory of volume subdirectories with .mokuro files: use every page
+            mokuros = sorted(candidate.glob('*.mokuro'))
+            if mokuros:
+                for mokuro in mokuros:
+                    vol_dir = mokuro.with_suffix('')
+                    if vol_dir.is_dir():
+                        images.extend(sorted(
+                            p for p in vol_dir.iterdir()
+                            if p.suffix.lower() in ('.png', '.jpg', '.jpeg', '.webp', '.bmp', '.jxl', '.avif')
+                        ))
+                continue
             images.extend(sorted(
                 p for p in candidate.iterdir()
                 if p.suffix.lower() in ('.png', '.jpg', '.jpeg', '.webp', '.bmp', '.jxl', '.avif')
             ))
         elif candidate.is_file():
             images.append(candidate)
-    return [img for img in images if img.with_suffix('.json').exists()]
+    return images
 
 
-_BENCHMARK_ONLY_ARGS = ('--region-detector', '--det', '--rec')
+_BENCHMARK_ONLY_ARGS = ('--region-detector', '--det', '--rec', '--paths')
 
 
 def main():
@@ -265,7 +336,7 @@ def main():
     argparser.add_argument('--region-detector', type=str, help='Optional region detector (cascade, docs/specs/detector-cascades.md)')
     argparser.add_argument('--recognizer', type=str, help='Recognizer engine name')
     argparser.add_argument('--engine', type=str, help='Unified engine name (overrides detector/recognizer)')
-    argparser.add_argument('paths', nargs='*', help='Image files or a directory (default: ./test_ocr)')
+    argparser.add_argument('--paths', nargs='*', default=None, help='Image files or a directory (default: ./test_ocr)')
     args, _unknown = argparser.parse_known_args()
 
     # strip benchmark-only flags before importing the main config (its
@@ -273,12 +344,13 @@ def main():
     argv = list(_sys.argv[1:])
     cleaned = []
     i = 0
+    only_flags = set(_BENCHMARK_ONLY_ARGS)
     while i < len(argv):
         arg = argv[i]
-        if arg in _BENCHMARK_ONLY_ARGS:
+        if arg in only_flags:
             i += 2
             continue
-        if arg.startswith('--region-detector='):
+        if any(arg.startswith(f + '=') for f in only_flags):
             i += 1
             continue
         cleaned.append(arg)
@@ -287,7 +359,7 @@ def main():
 
     from .config import config
 
-    images = find_test_data(args.paths)
+    images = find_test_data(args.paths or [])
     if not images:
         logger.error('No test images with matching .json ground truth found')
         sys.exit(1)
@@ -301,11 +373,20 @@ def main():
 
     logger.info(f'Benchmarking {pipeline.readable_name} on {len(images)} image(s)')
     results = []
+    hygiene_results = []
     for image_path in images:
         gt_path = image_path.with_suffix('.json')
         result = evaluate_image(pipeline, image_path, gt_path)
         if 'error' in result:
             logger.warning(f'{image_path.name}: pipeline error: {result["error"]}')
+            continue
+        if not gt_path.exists():
+            hygiene_results.append(result)
+            logger.info(
+                f'{image_path.parent.name}/{image_path.name}: paragraphs {result["paragraphs"]} '
+                f'| overlaps {result["hygiene_overlap_pairs"]} | duplicates {result["hygiene_duplicate_pairs"]} '
+                f'| tiny {result["hygiene_tiny"]} {result["hygiene_tiny_texts"][:4]}'
+            )
             continue
         results.append(result)
         logger.info(
@@ -329,6 +410,18 @@ def main():
                     f'| line IoU {sum(ious)/len(ious) if ious else float("nan"):.2f} | fallbacks {fallbacks} '
                     f'| blocks {para_match}/{gt_blocks} (para IoU {sum(para_ious)/len(para_ious) if para_ious else float("nan"):.2f}) '
                     f'| {elapsed:.2f}s/image')
+
+    if hygiene_results:
+        n = len(hygiene_results)
+        overlaps = sum(r['hygiene_overlap_pairs'] for r in hygiene_results)
+        dups = sum(r['hygiene_duplicate_pairs'] for r in hygiene_results)
+        dup_examples = [ex for r in hygiene_results for ex in r['hygiene_dup_examples']][:4]
+        tiny = sum(r['hygiene_tiny'] for r in hygiene_results)
+        elapsed = sum(r['elapsed'] for r in hygiene_results) / n
+        logger.info(f'== hygiene: {n} pages | overlap pairs {overlaps} | duplicate pairs {dups} '
+                    f'| tiny annotations {tiny} | {elapsed:.1f}s/page')
+        for shorter, longer in dup_examples:
+            logger.info(f'   dup: {shorter!r} vs {longer!r}')
 
 
 if __name__ == '__main__':

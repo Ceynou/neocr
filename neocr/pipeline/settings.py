@@ -32,6 +32,12 @@ LAYERABLE_DEFAULTS: Dict[str, Any] = {
     'normalization_cjk_spaces': False,
     'normalization_strip_control': False,
     'regex_filter': '',
+    'region_shrink': 1.0,
+    'region_fallback_min_conf': 0.0,
+    'region_fallback_coverage': 0.5,
+    'region_fallback_overlap': 0.5,
+    'trim_margins': False,
+    'trim_threshold': 12,
 }
 
 GLOBAL_ONLY_KEYS = {

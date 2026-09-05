@@ -99,7 +99,8 @@ class ComicTextDetector(BaseDetector):
         logger.info(f'Loading comic text detector model, using device {device}')
         self.text_detector_model = TextDetector(
             model_path=str(model_path), input_size=params['input_size'], device=device, act='leaky',
-            conf_thresh=params['conf_thresh'], nms_thresh=params['nms_thresh'])
+            conf_thresh=params['conf_thresh'], nms_thresh=params['nms_thresh'],
+            box_thresh=params['box_thresh'])
         self._cv2 = __import__('cv2')
         self._torch = torch
         self._TextDetector = TextDetector

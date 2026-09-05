@@ -114,11 +114,21 @@ class OcrPipeline:
 
     def _run_cascade(self, img: Image.Image) -> 'OcrDetectionResult':
         """
-        Region detector → padded region crops → line detector per region →
-        global coordinate mapping (docs/specs/detector-cascades.md §2).
+        Region + line cascade via full-image assignment
+        (docs/specs/detector-cascades.md §2, assignment variant):
+
+        1. region detector on the full image (boxes optionally shrunk
+           toward their center by `region_shrink`);
+        2. line detector on the full image at its native scale;
+        3. each line is assigned to the region containing most of its
+           area (>= 50%); lines outside every region are dropped;
+        4. regions without lines fall back to a whole-region detection.
+
+        Running the line detector once on the full image keeps its
+        native quality (region crops re-scale the input and fragment
+        lines); regions act as gates and paragraph groups.
         """
         from .data_types import ImageProperties, OcrDetectionResult
-        import numpy as np
 
         width, height = img.size
         region_result = self.region_detector.detect_bboxes(img)
@@ -126,77 +136,103 @@ class OcrPipeline:
         if not regions:
             return OcrDetectionResult(image_properties=ImageProperties(width=width, height=height), detections=[])
 
-        boxes = []
+        shrink = self.settings.region_shrink
+        region_boxes = []
         for d in regions:
             xs = [p[0] for p in d.polygon] if d.polygon else [d.bounding_box.left * width, d.bounding_box.right * width]
             ys = [p[1] for p in d.polygon] if d.polygon else [d.bounding_box.top * height, d.bounding_box.bottom * height]
-            boxes.append([min(xs), min(ys), max(xs), max(ys)])
-        padded = contact_pad_boxes(boxes, width, height, self.settings.crop_padding_ratio) \
-            if self.settings.crop_padding_mode == 'contact' else boxes
+            x1, y1, x2, y2 = min(xs), min(ys), max(xs), max(ys)
+            if shrink != 1.0:
+                cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
+                w, h = (x2 - x1) * shrink, (y2 - y1) * shrink
+                x1, y1, x2, y2 = cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2
+            region_boxes.append([x1, y1, x2, y2])
+
+        line_result = self.detector.detect_bboxes(img) if self.detector is not None else None
+        lines = line_result.detections if line_result is not None else []
+
+        def line_box(d):
+            if d.polygon:
+                xs = [p[0] for p in d.polygon]
+                ys = [p[1] for p in d.polygon]
+                return min(xs), min(ys), max(xs), max(ys)
+            b = d.bounding_box
+            return b.left * width, b.top * height, b.right * width, b.bottom * height
 
         detections = []
-        for i, (region, pad_box) in enumerate(zip(regions, padded)):
-            x1, y1, x2, y2 = [int(v) for v in pad_box]
-            x1, y1 = max(0, x1), max(0, y1)
-            x2, y2 = min(width, x2), min(height, y2)
-            if x2 <= x1 or y2 <= y1:
-                x1, y1, x2, y2 = [int(v) for v in boxes[i]]
-            crop = img.crop((x1, y1, x2, y2))
-            line_result = self.detector.detect_bboxes(crop)
-            region_lines = line_result.detections
+        assigned_counts = [0] * len(region_boxes)
+        assigned_area = [0.0] * len(region_boxes)
+        for d in lines:
+            lx1, ly1, lx2, ly2 = line_box(d)
+            line_area = max(1e-9, (lx2 - lx1) * (ly2 - ly1))
+            best_region, best_cover = -1, 0.0
+            for i, (rx1, ry1, rx2, ry2) in enumerate(region_boxes):
+                ix = max(0.0, min(lx2, rx2) - max(lx1, rx1))
+                iy = max(0.0, min(ly2, ry2) - max(ly1, ry1))
+                cover = ix * iy / line_area
+                if cover > best_cover:
+                    best_cover, best_region = cover, i
+            if best_region < 0 or best_cover < 0.5:
+                continue  # orphan line: outside every region
+            assigned_counts[best_region] += 1
+            rx1, ry1, rx2, ry2 = region_boxes[best_region]
+            ix = max(0.0, min(lx2, rx2) - max(lx1, rx1))
+            iy = max(0.0, min(ly2, ry2) - max(ly1, ry1))
+            assigned_area[best_region] += ix * iy
+            det = DetectionData(
+                bounding_box=d.bounding_box,
+                polygon=d.polygon,
+                confidence=d.confidence,
+                group_id=best_region,
+                line_id=d.line_id if d.line_id is not None else d.group_id,
+                is_vertical=d.is_vertical,
+                crop=d.crop,
+                metadata={**(d.metadata or {}), 'subgroup': d.group_id},
+            )
+            detections.append(det)
 
-            mapped = []
-            for d in region_lines:
-                new_polygon = None
-                if d.polygon:
-                    new_polygon = [[float(px + x1), float(py + y1)] for px, py in d.polygon]
-                    gx1 = min(p[0] for p in new_polygon)
-                    gy1 = min(p[1] for p in new_polygon)
-                    gx2 = max(p[0] for p in new_polygon)
-                    gy2 = max(p[1] for p in new_polygon)
-                    outside = ((min(gx2, x2) - max(gx1, x1)) * (min(gy2, y2) - max(gy1, y1)))
-                    area = max((gx2 - gx1) * (gy2 - gy1), 1e-6)
-                    if outside / area < 0.8:
-                        # clamp detections spilling beyond the padded region
-                        new_polygon = self._clamp_polygon(new_polygon, x1, y1, x2, y2)
-                new_bbox = BoundingBox(
-                    center_x=float(d.bounding_box.center_x * (x2 - x1) + x1) / width,
-                    center_y=float(d.bounding_box.center_y * (y2 - y1) + y1) / height,
-                    width=float(d.bounding_box.width * (x2 - x1) / width),
-                    height=float(d.bounding_box.height * (y2 - y1) / height),
-                )
-                if new_polygon:
-                    gx1 = min(p[0] for p in new_polygon) / width
-                    gy1 = min(p[1] for p in new_polygon) / height
-                    gx2 = max(p[0] for p in new_polygon) / width
-                    gy2 = max(p[1] for p in new_polygon) / height
-                    new_bbox = BoundingBox(center_x=float((gx1 + gx2) / 2), center_y=float((gy1 + gy2) / 2),
-                                           width=float(gx2 - gx1), height=float(gy2 - gy1))
-                mapped.append(DetectionData(
-                    bounding_box=new_bbox,
-                    polygon=new_polygon,
-                    confidence=d.confidence,
-                    group_id=i,
-                    line_id=d.line_id if d.line_id is not None else None,
-                    is_vertical=d.is_vertical,
-                    crop=d.crop,
-                    metadata={**(d.metadata or {}), 'subgroup': d.group_id},
-                ))
-
-            if mapped:
-                detections.extend(mapped)
-            else:
-                # empty region: emit the padded region as a single detection crop
-                detections.append(DetectionData(
-                    bounding_box=region.bounding_box,
-                    polygon=[[float(x1), float(y1)], [float(x2), float(y1)], [float(x2), float(y2)], [float(x1), float(y2)]],
-                    class_label=region.class_label,
-                    class_index=region.class_index,
-                    confidence=region.confidence,
-                    group_id=i,
-                    is_vertical=region.is_vertical,
-                    metadata={'empty_region': True},
-                ))
+        fallback_min_conf = self.settings.region_fallback_min_conf
+        # fallback candidates: unassigned regions not already covered by
+        # assigned-line text, above the confidence gate, highest conf first
+        candidates = []
+        for i, (region, (x1, y1, x2, y2)) in enumerate(zip(regions, region_boxes)):
+            if assigned_counts[i] > 0:
+                continue
+            if region.confidence is not None and region.confidence < fallback_min_conf:
+                continue
+            region_area = max(1e-9, (x2 - x1) * (y2 - y1))
+            if assigned_area[i] / region_area >= self.settings.region_fallback_coverage:
+                continue  # text already read via assigned lines
+            candidates.append((region.confidence or 0.0, i, region, (x1, y1, x2, y2)))
+        candidates.sort(key=lambda c: -c[0])
+        kept_fallbacks = []
+        for conf, i, region, (x1, y1, x2, y2) in candidates:
+            duplicate = False
+            for _, _, _, (kx1, ky1, kx2, ky2) in kept_fallbacks:
+                ix = max(0.0, min(x2, kx2) - max(x1, kx1))
+                iy = max(0.0, min(y2, ky2) - max(y1, ky1))
+                inter = ix * iy
+                if inter <= 0:
+                    continue
+                smaller = min((x2 - x1) * (y2 - y1), (kx2 - kx1) * (ky2 - ky1))
+                if inter / smaller > self.settings.region_fallback_overlap:
+                    duplicate = True
+                    break
+            if duplicate:
+                continue
+            kept_fallbacks.append((conf, i, region, (x1, y1, x2, y2)))
+        self._fallback_groups = {i for _, i, _, _ in kept_fallbacks}
+        for conf, i, region, (x1, y1, x2, y2) in kept_fallbacks:
+            detections.append(DetectionData(
+                bounding_box=region.bounding_box,
+                polygon=[[float(x1), float(y1)], [float(x2), float(y1)], [float(x2), float(y2)], [float(x1), float(y2)]],
+                class_label=region.class_label,
+                class_index=region.class_index,
+                confidence=region.confidence,
+                group_id=i,
+                is_vertical=region.is_vertical,
+                metadata={'empty_region': True},
+            ))
 
         self.region_metadata = {
             i: {'class_label': d.class_label, 'class_index': d.class_index,
@@ -260,26 +296,66 @@ class OcrPipeline:
         if not img:
             raise RuntimeError('Invalid image provided')
         try:
+            trim_offset = None
+            original_size = img.size
+            if self.settings.trim_margins:
+                from .trim import trim_bbox, trim_image
+                bbox = trim_bbox(img, self.settings.trim_threshold)
+                if bbox is not None:
+                    trim_offset = (bbox[0], bbox[1])
+                    trimmed_size = (bbox[2] - bbox[0], bbox[3] - bbox[1])
+                    img = trim_image(img, self.settings.trim_threshold)
+                else:
+                    trimmed_size = original_size
+            else:
+                trimmed_size = original_size
             if self.detector is None:
                 return self._recognize_whole_image(img)
             if self.region_detector is not None:
                 detection_result = self._run_cascade(img)
             else:
                 detection_result = self.detector.detect_bboxes(img)
-            detections = detection_result.detections
-            detections = self._sort_detections(detections)
+            detections = self._sort_detections(detection_result.detections)
+            detection_result.detections = detections
+            # crops and recognition run in the trimmed frame
             crops = self._make_crops(img, detections)
             if not detections:
+                if trim_offset is not None:
+                    self._untrim(detection_result, trim_offset, trimmed_size, original_size)
                 return OcrResult(
                     image_properties=detection_result.image_properties,
                     engine_capabilities=self.capabilities,
                     paragraphs=[],
                 )
             text_result = self.recognizer.recognize_texts(img, crops, detections)
+            # geometry maps back to the original frame only for assembly/output
+            if trim_offset is not None:
+                self._untrim(detection_result, trim_offset, trimmed_size, original_size)
             return self._assemble(detection_result, text_result.results)
         finally:
             if is_path:
                 img.close()
+
+    def _untrim(self, detection_result, offset, trimmed_size, original_size):
+        """Map normalized trimmed-frame coordinates back to the original frame."""
+        ox, oy = offset
+        tw, th = trimmed_size
+        ow, oh = original_size
+        for d in detection_result.detections:
+            b = d.bounding_box
+            cx_px = b.center_x * tw + ox
+            cy_px = b.center_y * th + oy
+            d.bounding_box = BoundingBox(
+                center_x=cx_px / ow, center_y=cy_px / oh,
+                width=b.width * tw / ow, height=b.height * th / oh,
+                rotation_z=b.rotation_z)
+            if d.polygon:
+                d.polygon = [[px * tw + ox, py * th + oy] for px, py in d.polygon]
+        detection_result.image_properties.width = int(ow)
+        detection_result.image_properties.height = int(oh)
+        for meta in getattr(self, 'region_metadata', {}).values():
+            if meta.get('polygon'):
+                meta['polygon'] = [[px + ox, py + oy] for px, py in meta['polygon']]
 
     def _recognize_whole_image(self, img: Image.Image) -> OcrResult:
         text_result = self.recognizer.recognize_texts(img, [img])
@@ -346,6 +422,9 @@ class OcrPipeline:
         lines_by_key = {}
         paragraph_key = {}
         for i, (detection, rec) in enumerate(zip(detection_result.detections, recognitions)):
+            # drop empty-region fallbacks whose recognition found no text
+            if (detection.metadata or {}).get('empty_region') and not rec.text.strip():
+                continue
             group = detection.group_id if detection.group_id is not None else 10 ** 9 + i
             line = detection.line_id if detection.line_id is not None else i
             key = (group, line)
@@ -398,10 +477,15 @@ class OcrPipeline:
             para_groups.setdefault(paragraph_key[key], []).append(line)
 
         region_metadata = getattr(self, 'region_metadata', {})
+        fallback_groups = getattr(self, '_fallback_groups', set())
         for group, lines in para_groups.items():
             paragraph = Paragraph(bounding_box=merge_bounding_boxes(lines), lines=lines)
             if group in region_metadata:
-                paragraph.detection_metadata = region_metadata[group]
+                paragraph.detection_metadata = dict(region_metadata[group])
+            if group in fallback_groups:
+                if paragraph.detection_metadata is None:
+                    paragraph.detection_metadata = {}
+                paragraph.detection_metadata['fallback'] = True
             paragraphs.append(paragraph)
 
         return OcrResult(

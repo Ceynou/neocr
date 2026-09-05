@@ -56,19 +56,23 @@ def levenshtein(a: str, b: str) -> int:
 
 
 def flatten_result(result: OcrResult):
-    """[(normalized_text, raw_text, bounding_box)] for every line."""
+    """[(normalized_text, raw_text, bounding_box, is_fallback)] and fallback count."""
     lines = []
+    fallback_count = 0
     if result.whole_image_texts:
         for text in result.whole_image_texts:
             if text.strip():
-                lines.append((normalize_text(text), text, None))
-        return lines
+                lines.append((normalize_text(text), text, None, False))
+        return lines, 0
     for p in result.paragraphs:
+        is_fallback = bool((p.detection_metadata or {}).get('fallback'))
         for l in p.lines:
             text = l.text or ''.join(w.text for w in l.words)
             if text.strip():
-                lines.append((normalize_text(text), text, l.bounding_box))
-    return lines
+                if is_fallback:
+                    fallback_count += 1
+                lines.append((normalize_text(text), text, l.bounding_box, is_fallback))
+    return lines, fallback_count
 
 
 def load_ground_truth(path: Path):
@@ -115,7 +119,8 @@ def quad_iou(quad, box, img_width, img_height) -> Optional[float]:
 def match_lines(pred_lines, gt_lines):
     """Greedy 1:1 matching by text similarity then distance."""
     candidates = []
-    for pi, (ptext, praw, box) in enumerate(pred_lines):
+    for pi, entry in enumerate(pred_lines):
+        ptext = entry[0]
         for gi, gt in enumerate(gt_lines):
             if not ptext and not gt['text']:
                 continue
@@ -136,6 +141,32 @@ def match_lines(pred_lines, gt_lines):
     return matches, used_p, used_g
 
 
+def quad_box(quad):
+    xs = [p[0] for p in quad]; ys = [p[1] for p in quad]
+    return [min(xs), min(ys), max(xs), max(ys)]
+
+
+def box_iou(a, b):
+    ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    iy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    inter = ix * iy
+    union = max(1e-9, (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter)
+    return inter / union
+
+
+def match_boxes(pred_boxes, gt_boxes, thresh=0.3):
+    used, ious = set(), []
+    for g in gt_boxes:
+        best, bi = 0.0, -1
+        for i, p in enumerate(pred_boxes):
+            v = box_iou(g, p)
+            if v > best:
+                best, bi = v, i
+        if bi >= 0 and bi not in used and best > thresh:
+            used.add(bi); ious.append(best)
+    return len(ious), ious
+
+
 def evaluate_image(pipeline, image_path: Path, gt_path: Path):
     import pillow_jxl  # noqa: F401
     from PIL import Image
@@ -147,6 +178,9 @@ def evaluate_image(pipeline, image_path: Path, gt_path: Path):
     img_width, img_height, gt_lines = load_ground_truth(gt_path)
     if gt_lines is None:
         return {'error': 'invalid ground truth', 'elapsed': 0.0}
+    gt_data_blocks = json.loads(gt_path.read_text(encoding='utf-8')).get('blocks', [])
+    if gt_lines is None:
+        return {'error': 'invalid ground truth', 'elapsed': 0.0}
     img = Image.open(image_path).convert('RGB')
 
     start = time.monotonic()
@@ -155,19 +189,32 @@ def evaluate_image(pipeline, image_path: Path, gt_path: Path):
     if not ok:
         return {'error': result, 'elapsed': elapsed}
 
-    pred_lines = flatten_result(result)
+    pred_lines, fallback_count = flatten_result(result)
     matches, used_p, used_g = match_lines(pred_lines, gt_lines)
+    direct_lines = [pl for pl in pred_lines if not pl[3]]
+
+    # paragraph/region-level correspondence vs GT blocks
+    para_boxes = []
+    for p in result.paragraphs:
+        b = p.bounding_box
+        para_boxes.append([b.left * img_width, b.top * img_height, b.right * img_width, b.bottom * img_height])
+    gt_block_boxes = [b['box'] if isinstance(b.get('box'), list) else quad_box(b['lines_coords'][0]) if b.get('lines_coords') else None for b in gt_data_blocks]
+    gt_block_boxes = [b for b in gt_block_boxes if b]
+    para_matched, para_ious = match_boxes(para_boxes, gt_block_boxes)
 
     total_chars = sum(len(gt['text']) for gt in gt_lines) or 1
     total_distance = 0
     ious = []
+    direct_ious = []
     for pi, gi, _similarity in matches:
-        ptext, _praw, box = pred_lines[pi]
+        ptext, _praw, box = pred_lines[pi][0], pred_lines[pi][1], pred_lines[pi][2]
         gt = gt_lines[gi]
         total_distance += levenshtein(ptext, gt['text'])
         iou = quad_iou(gt['quad'], box, img_width, img_height)
         if iou is not None:
             ious.append(iou)
+        if not pred_lines[pi][3]:
+            direct_ious.append(iou)
     # unmatched ground truth lines count as full errors
     for gi in range(len(gt_lines)):
         if gi not in used_g:
@@ -182,6 +229,12 @@ def evaluate_image(pipeline, image_path: Path, gt_path: Path):
         'line_recall': len(matches) / len(gt_lines) if gt_lines else 0.0,
         'precision': len(matches) / len(pred_lines) if pred_lines else 0.0,
         'mean_iou': sum(ious) / len(ious) if ious else None,
+        'para_matched': para_matched,
+        'gt_blocks': len(gt_block_boxes),
+        'para_iou': sum(para_ious) / len(para_ious) if para_ious else None,
+        'fallbacks': fallback_count,
+        'direct_line_iou': (sum(d for d in direct_ious if d is not None) / len([d for d in direct_ious if d is not None])
+                            if any(d is not None for d in direct_ious) else None),
     }
 
 
@@ -256,11 +309,9 @@ def main():
             continue
         results.append(result)
         logger.info(
-            f'{image_path.name}: CER {result["cer"]:.3f} | line recall {result["line_recall"]:.2f} '
-            f'({result["matched"]}/{result["gt_lines"]}) | precision {result["precision"]:.2f} '
-            f'| IoU {result["mean_iou"]:.2f}' if result['mean_iou'] is not None else
-            f'{image_path.name}: CER {result["cer"]:.3f} | line recall {result["line_recall"]:.2f} '
-            f'({result["matched"]}/{result["gt_lines"]}) | precision {result["precision"]:.2f}'
+            f'{image_path.name}: CER {result["cer"]:.3f} | blocks {result["para_matched"]}/{result["gt_blocks"]} '
+            f'(para IoU {result["para_iou"]:.2f}) | lines {result["matched"]}/{result["gt_lines"]} '
+            f'(IoU {result["mean_iou"]:.2f}) | precision {result["precision"]:.2f}'
         )
 
     if results:
@@ -269,8 +320,15 @@ def main():
         recall = sum(r['line_recall'] for r in results) / n
         precision = sum(r['precision'] for r in results) / n
         elapsed = sum(r['elapsed'] for r in results) / n
-        ious = [r['mean_iou'] for r in results if r['mean_iou'] is not None]
-        logger.info(f'== {pipeline.readable_name}: mean CER {cer:.3f} | line recall {recall:.2f} | precision {precision:.2f} | IoU {sum(ious)/len(ious) if ious else float("nan"):.2f} | {elapsed:.2f}s/image')
+        ious = [r.get('direct_line_iou') for r in results if r.get('direct_line_iou') is not None]
+        fallbacks = sum(r.get('fallbacks', 0) for r in results)
+        para_ious = [r['para_iou'] for r in results if r.get('para_iou') is not None]
+        para_match = sum(r['para_matched'] for r in results)
+        gt_blocks = sum(r['gt_blocks'] for r in results)
+        logger.info(f'== {pipeline.readable_name}: mean CER {cer:.3f} | line recall {recall:.2f} | precision {precision:.2f} '
+                    f'| line IoU {sum(ious)/len(ious) if ious else float("nan"):.2f} | fallbacks {fallbacks} '
+                    f'| blocks {para_match}/{gt_blocks} (para IoU {sum(para_ious)/len(para_ious) if para_ious else float("nan"):.2f}) '
+                    f'| {elapsed:.2f}s/image')
 
 
 if __name__ == '__main__':

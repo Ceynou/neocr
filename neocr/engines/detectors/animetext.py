@@ -78,14 +78,14 @@ class AnimeTextYoloDetector(UltralyticsDetectorMixin, BaseDetector):
         recognition_confidence=False,
     )
     PARAMS = [
-        Param('size', choices=Choice([f'yolo12{s}' for s in _ANIMETEXT_SIZES]), default='yolo12m',
+        Param('size', choices=Choice([f'yolo12{s}' for s in _ANIMETEXT_SIZES]), default='yolo12x',
               help='Model size (speed/accuracy tradeoff)'),
         Param('variant', choices=Choice(['pt', 'onnx']), default='pt', help='Model backend variant'),
         Param('conf_threshold', float, default=0.1, min=0.0, max=1.0, help='Confidence threshold'),
-        Param('iou', float, default=0.35, min=0.0, max=1.0, help='NMS IoU threshold'),
+        Param('iou', float, default=0.6, min=0.0, max=1.0, help='NMS IoU threshold'),
         Param('max_det', int, default=300, min=1, help='Max detections per image'),
         Param('agnostic_nms', bool, default=False, help='Class-agnostic NMS'),
-        Param('imgsz', int, default=1024, min=64, max=4096, help='Inference image size'),
+        Param('imgsz', int, default=1280, min=64, max=4096, help='Inference image size'),
         Param('half', bool, default=False, help='FP16 inference (GPU, pt backend only)'),
         Param('device', str, default='auto', help='cpu/cuda/mps/auto'),
         Param('model_path', str, default=None, help='Explicit local model path override'),

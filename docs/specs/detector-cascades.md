@@ -40,44 +40,43 @@ Rules:
   `animetext+ctd+hayai` string chaining (keeps `+` unambiguous for
   pair names).
 
-## 2. Execution algorithm
+## 2. Execution algorithm (assignment design, v2.1 as implemented)
 
-Given image `I`:
+Empirical note: the originally specified per-region line pass (running
+the line detector inside each padded region crop) re-scales the line
+detector's input and fragments/duplicates lines (measured: 28 lines
+predicted vs 15 ground truth on the reference page). The implemented
+design keeps the line detector at its native full-image scale and uses
+regions for gating and grouping:
 
 1. **Region pass**: `region_detector.detect_bboxes(I)` → regions
-   `R = [r1..rn]` (pixel polygons + optional classes/masks/confidences
-   preserved on the final result).
-2. **Region padding**: each region box is dilated using the pipeline's
-   crop padding policy (`crop_padding_mode`/`ratio`, resolved through
-   `settings-layering.md`; `contact` by default) against the other
-   regions only. Padded regions are clamped to the image.
-3. **Line pass per region**: for each padded region `ri`:
-   - crop `I` to `ri` and run `detector.detect_bboxes(crop)`;
-   - translate every returned line detection (bounding box, polygon,
-     mask, crop-local metadata) back to global coordinates by the crop
-     offset (polygon + bbox; masks padded onto the global canvas lazily
-     only if a consumer requests masks);
-   - attach `group_id = i` (region index ⇒ paragraph grouping) and keep
-     the line detector's own `line_id`/`group_id` renamed to
-     `subgroup`/`subline` metadata (CTD chunk grouping survives intact
-     within a region);
-   - if the line detector returned a detection whose polygon exceeds the
-     padded region by more than 20% of its area (a line spilling across
-     the border), the detection is clamped to the region polygon.
-4. **Orphan policy**: line detections from the region passes are the
-   only ones kept — the line detector is never run on the full image,
-   so orphan lines cannot occur by construction; text missed by the
-   region detector is missed by the pipeline (accepted trade-off, per
-   decision).
-5. **Empty regions**: a padded region where the line pass returns zero
-   detections is emitted as a **single detection** whose polygon is the
-   padded region box, `group_id = i`, `metadata.empty_region = true`.
-   The recognizer then reads the whole region crop (region detectors are
-   chosen so that a region is roughly one text block / bubble).
-6. **Recognition + assembly**: unchanged pair pipeline behavior
-   (recognizer over line crops — or region crops for empty regions —
-   then grouped assembly). CTD's pre-rectified line crops propagate as
-   today.
+   `R = [r1..rn]`; boxes optionally shrunk toward their center by the
+   `region_shrink` setting (default 1.0 — region detectors trained with
+   generous padding may benefit from ~0.85).
+2. **Line pass**: `detector.detect_bboxes(I)` once, on the full image.
+3. **Assignment**: each line is assigned to the region containing the
+   largest fraction of its area (≥ 50%); `group_id = region index`
+   (⇒ paragraph grouping), the line detector's own group becomes
+   `subgroup` metadata. Lines outside every region are dropped (orphan
+   policy).
+4. **Empty-region fallback**: regions with zero assigned lines whose
+   area is not already covered by assigned-line text
+   (`region_fallback_coverage`, default 0.5) and above
+   `region_fallback_min_conf` (default 0) emit a single
+   whole-region detection (`metadata.empty_region = true`) which the
+   recognizer reads as one crop. Overlapping fallbacks are deduplicated
+   keeping the highest confidence (`region_fallback_overlap`, default
+   0.5); fallbacks whose recognition yields no text are dropped at
+   assembly. Paragraphs born from fallbacks carry
+   `detection_metadata.fallback = true`.
+5. **Recognition + assembly**: unchanged pair pipeline behavior;
+   region-level metadata (class, confidence, polygon) is attached to
+   each paragraph's `detection_metadata`.
+
+Measured on the test set (animetext yolo12x conf 0.1 / iou 0.6 /
+imgsz 1280 → ctd → hayai): CER 0.155 vs 0.208 for the plain
+ctd+hayai pair, line recall 0.96 vs 0.91, line IoU 0.80,
+blocks matched 22/23, paragraph IoU 0.77.
 
 Vertical flag handling: the region's `is_vertical` (when the region
 detector provides it) is inherited by empty-region detections; line

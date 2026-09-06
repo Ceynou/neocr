@@ -166,6 +166,9 @@ def get_or_build_request_pipeline(request):
                 return manager.get(name, log_loading=False)
             return manager.get(f'{detector}+{recognizer}', log_loading=False)
         return manager.get(recognizer, log_loading=False)
+    # bare request: no engine override, use the active pipeline
+    if state.engine_instances:
+        return state.engine_instances[state.engine_index]
     return None
 
 

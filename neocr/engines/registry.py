@@ -69,6 +69,14 @@ def _collect_module(module_name: str):
         if not kinds:
             continue
 
+        from .catalog import evidence_for
+        from .models import ModelFamily
+        obj.capability_evidence = evidence_for(obj)
+        if not getattr(obj, '_family_for_payload', None):
+            families = [value for value in vars(module).values() if isinstance(value, ModelFamily)]
+            if len(families) == 1:
+                obj._family_for_payload = families[0]
+
         if 'detector' in kinds:
             AVAILABLE_DETECTORS[name] = obj
         if 'recognizer' in kinds:

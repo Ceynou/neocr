@@ -33,7 +33,7 @@ class Backbone(BackboneBase):
     def __init__(self, name="resnet50", dilation=True):
         backbone = getattr(torchvision.models, name)(
             replace_stride_with_dilation=[False, False, dilation],
-            pretrained=False,
+            weights=None,
         )
         super().__init__(backbone)
 

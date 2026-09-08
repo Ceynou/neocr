@@ -58,31 +58,36 @@ class AnimeTextYoloDetector(UltralyticsDetectorMixin, BaseDetector):
     key = 'Y'
     config_entry = 'animetext'
     local = True
-    languages = ['ja', '*']
+    languages = ['*']  # Domain bias is anime/manga; detection does not select recognition languages.
     threading_support = True
     requirements = ['ultralytics']
     model_url = 'https://huggingface.co/deepghs/AnimeText_yolo'
     detection_granularity = 'region'
+    text_classes = {'text_block'}
+    RECOMMENDED_PROCESSING = {'reorder_text': False, 'furigana_filter': False, 'crop_padding_mode': 'none'}
     capabilities = EngineCapabilities(
         symbols=False,
         symbol_bounding_boxes=False,
         words=False,
         word_bounding_boxes=False,
-        lines=True,
-        line_bounding_boxes=True,
+        lines=False,
+        line_bounding_boxes=False,
         paragraphs=False,
         paragraph_bounding_boxes=False,
         masks=False,
         classes=False,
         detection_confidence=True,
         recognition_confidence=False,
+        regions=True,
+        region_bounding_boxes=True,
+        class_labels=['text_block'],
     )
     PARAMS = [
         Param('size', choices=Choice([f'yolo12{s}' for s in _ANIMETEXT_SIZES]), default='yolo12x',
               help='Model size (speed/accuracy tradeoff)'),
         Param('variant', choices=Choice(['pt', 'onnx']), default='pt', help='Model backend variant'),
-        Param('conf_threshold', float, default=0.1, min=0.0, max=1.0, help='Confidence threshold'),
-        Param('iou', float, default=0.6, min=0.0, max=1.0, help='NMS IoU threshold'),
+        Param('conf_threshold', float, default=0.425, min=0.0, max=1.0, help='Region confidence. Model-card F1 threshold for size X is 0.425; lower thresholds retain more uncertain artwork.'),
+        Param('iou', float, default=0.7, min=0.0, max=1.0, help='Same-class NMS IoU threshold; not a reading-order or ruby filter.'),
         Param('max_det', int, default=300, min=1, help='Max detections per image'),
         Param('agnostic_nms', bool, default=False, help='Class-agnostic NMS'),
         Param('imgsz', int, default=1280, min=64, max=4096, help='Inference image size'),
@@ -90,6 +95,11 @@ class AnimeTextYoloDetector(UltralyticsDetectorMixin, BaseDetector):
         Param('device', str, default='auto', help='cpu/cuda/mps/auto'),
         Param('model_path', str, default=None, help='Explicit local model path override'),
     ]
+
+    @classmethod
+    def parameter_defaults(cls, selection):
+        return {'conf_threshold': {'yolo12n': .251, 'yolo12s': .272, 'yolo12m': .299,
+                                   'yolo12l': .426, 'yolo12x': .425}.get(selection.get('size'), .425)}
 
     def __init__(self, config: Optional[dict] = None):
         from ...pipeline.base import resolve_params

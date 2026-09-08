@@ -50,6 +50,8 @@ class ComicTextDetector(BaseDetector):
     requirements = ['torch', 'opencv-python-headless', 'pyclipper', 'shapely', 'scipy']
     model_url = 'https://github.com/kha-white/comic-text-detector'
     detection_granularity = 'line'
+    text_classes = {'text'}
+    RECOMMENDED_PROCESSING = {'reorder_text': True, 'furigana_filter': True, 'crop_padding_mode': 'none'}
     capabilities = EngineCapabilities(
         symbols=False,
         symbol_bounding_boxes=False,
@@ -63,6 +65,10 @@ class ComicTextDetector(BaseDetector):
         classes=False,
         detection_confidence=False,
         recognition_confidence=False,
+        regions=True,
+        region_bounding_boxes=True,
+        polygons=True,
+        inferred=['line direction', 'geometric reading order'],
     )
     PARAMS = [
         Param('chunking', bool, default=True, help='Split long lines into chunks (mokuro-style)'),
@@ -89,7 +95,11 @@ class ComicTextDetector(BaseDetector):
 
         # honor the model downloaded by old neocr versions
         ctd_path = CTD_LEGACY_DIR / 'comictextdetector.pt'
-        if ctd_path.exists():
+        if params.get('model_path'):
+            model_path = Path(params['model_path']).expanduser()
+            if not model_path.is_file():
+                raise FileNotFoundError(model_path)
+        elif ctd_path.exists():
             model_path = ctd_path
         else:
             model_path = resolve_model(CTD_FAMILY.default(), engine_name=self.name)
@@ -115,11 +125,7 @@ class ComicTextDetector(BaseDetector):
 
     def detect_masks(self, image) -> OcrDetectionResult:
         """Detection pass returning refined text masks on each DetectionData."""
-        result = self.detect_bboxes(image)
-        if self._last_mask is not None:
-            for d in result.detections:
-                d.mask = self._last_mask
-        return result
+        return self.detect_bboxes(image)
 
     def detect_bboxes(self, image) -> OcrDetectionResult:
         img, is_path = input_to_pil_image(image)
@@ -152,7 +158,10 @@ class ComicTextDetector(BaseDetector):
 
             line_density = line_mask.sum(axis=0)
             line_density = np.convolve(line_density, k, 'same')
-            line_density /= line_density.max()
+            peak = line_density.max()
+            if peak <= 0:
+                return [line_crop], []
+            line_density /= peak
 
             anchor_window *= textheight
 
@@ -160,8 +169,8 @@ class ComicTextDetector(BaseDetector):
             for anchor in anchors:
                 anchor = int(anchor)
 
-                n0 = np.clip(anchor - anchor_window // 2, 0, w)
-                n1 = np.clip(anchor + anchor_window // 2, 0, w)
+                n0 = int(np.clip(anchor - anchor_window // 2, 0, w - 1))
+                n1 = int(np.clip(anchor + anchor_window // 2, n0 + 1, w))
 
                 p = line_density[n0:n1].argmin()
                 p += n0
@@ -199,7 +208,6 @@ class ComicTextDetector(BaseDetector):
         img_width, img_height = img.size
 
         _, mask_refined, blk_list = self.text_detector_model(img_np, refine_mode=1, keep_undetected_mask=True)
-        self._last_mask = mask_refined
 
         detections: List[DetectionData] = []
         line_counter = 0
@@ -218,7 +226,7 @@ class ComicTextDetector(BaseDetector):
                     cut_points = []
 
                 if cut_points:
-                    h, w = np.asarray(chunks[0]).shape[:2]
+                    w = sum(chunk.shape[1] for chunk in chunks)
                     boundaries = [0] + list(cut_points) + [w]
                 else:
                     boundaries = [0, 1]
@@ -237,6 +245,9 @@ class ComicTextDetector(BaseDetector):
                     else:
                         f0, f1 = 0.0, 1.0
                     polygon = self._chunk_polygon(line_quad, vertical, f0, f1)
+                    ch, cw = chunk.shape[:2]
+                    crop_transform = self._cv2.getPerspectiveTransform(
+                        np.float32([[0, 0], [cw, 0], [cw, ch], [0, ch]]), np.float32(polygon))
                     x1 = min(p[0] for p in polygon)
                     y1 = min(p[1] for p in polygon)
                     x2 = max(p[0] for p in polygon)
@@ -248,10 +259,14 @@ class ComicTextDetector(BaseDetector):
                         line_id=line_id,
                         is_vertical=vertical,
                         crop=chunk,
-                        metadata={'chunk_index': chunk_idx},
+                        class_label='text',
+                        crop_transform=crop_transform,
+                        reading_order=len(detections),
+                        metadata={'chunk_index': chunk_idx, 'orientation_source': 'CTD line grouping'},
                     ))
 
         return OcrDetectionResult(
             image_properties=ImageProperties(width=img_width, height=img_height),
             detections=detections,
+            mask=mask_refined,
         )

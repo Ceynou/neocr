@@ -13,7 +13,10 @@ Two layers of results:
 words -> symbols) that the rest of the application consumes.
 """
 
+import base64
+import zlib
 from dataclasses import dataclass, field
+from math import isfinite
 from typing import List, Optional
 
 import numpy as np
@@ -22,14 +25,23 @@ import numpy as np
 @dataclass
 class BoundingBox:
     """
-    Represents the normalized coordinates of a detected element.
-    All values are floats between 0.0 and 1.0.
+    Final result coordinates are normalized to the source image.
+    Recognizer symbol/word boxes use crop pixels until the pipeline maps them.
     """
     center_x: float
     center_y: float
     width: float
     height: float
     rotation_z: Optional[float] = None  # Optional rotation in radians
+
+    def __post_init__(self):
+        for key in ('center_x', 'center_y', 'width', 'height', 'rotation_z'):
+            value = getattr(self, key)
+            if value is not None:
+                value = float(value)
+                if not isfinite(value):
+                    raise ValueError(f'BoundingBox.{key} must be finite')
+                setattr(self, key, value)
 
     @property
     def left(self) -> float:
@@ -54,6 +66,7 @@ class Symbol:
     text: str
     bounding_box: BoundingBox
     separator: Optional[str] = None  # The character(s) that follow the symbol, e.g., a space
+    confidence: Optional[float] = None
 
 
 @dataclass
@@ -63,6 +76,7 @@ class Word:
     bounding_box: BoundingBox
     separator: Optional[str] = None  # The character(s) that follow the word, e.g., a space
     symbols: Optional[List[Symbol]] = None  # Optional: if the engine supports symbol-level recognition, list of detected symbols
+    confidence: Optional[float] = None
 
 
 @dataclass
@@ -72,6 +86,12 @@ class Line:
     words: List[Word] = field(default_factory=list)
     text: Optional[str] = None  # Optional: The entire text line, as reported by the OCR engine
     writing_direction: Optional[str] = None  # Optional: e.g., "LEFT_TO_RIGHT"
+    raw_text: Optional[str] = None
+    confidence: Optional[float] = None
+    polygon: Optional[List[List[float]]] = None
+    granularity: str = 'line'
+    region_ids: List[str] = field(default_factory=list)
+    metadata: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -81,6 +101,7 @@ class Paragraph:
     lines: List[Line] = field(default_factory=list)
     writing_direction: Optional[str] = None  # Optional: e.g., "LEFT_TO_RIGHT"
     detection_metadata: Optional[dict] = None  # Region-detector metadata in cascades (class, confidence, mask ref)
+    region_ids: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -93,23 +114,32 @@ class ImageProperties:
     window_handle: Optional[int] = None  # Optional: handle of the scanned window
     window_x: Optional[int] = None  # Optional: X position of the scanned area relative to the window
     window_y: Optional[int] = None  # Optional: Y position of the scanned area relative to the window
+    source_width: Optional[int] = None  # Native pixel dimensions when window DPI scales width/height
+    source_height: Optional[int] = None
 
 
 @dataclass
 class EngineCapabilities:
     """Represents the features natively supported by the OCR engine."""
-    symbols: bool
-    symbol_bounding_boxes: bool
-    words: bool
-    word_bounding_boxes: bool
-    lines: bool
-    line_bounding_boxes: bool
-    paragraphs: bool
-    paragraph_bounding_boxes: bool
+    symbols: bool = False
+    symbol_bounding_boxes: bool = False
+    words: bool = False
+    word_bounding_boxes: bool = False
+    lines: bool = False
+    line_bounding_boxes: bool = False
+    paragraphs: bool = False
+    paragraph_bounding_boxes: bool = False
     masks: bool = False  # Instance segmentation masks per detection
     classes: bool = False  # Class labels per detection (e.g. text / sfx / bubble)
     detection_confidence: bool = False  # Confidence scores per detection
     recognition_confidence: bool = False  # Confidence scores per recognized text
+    regions: bool = False
+    region_bounding_boxes: bool = False
+    polygons: bool = False
+    reading_order: bool = False
+    orientation: bool = False
+    class_labels: List[str] = field(default_factory=list)
+    inferred: List[str] = field(default_factory=list)
 
     def readable(self) -> str:
         entries = []
@@ -137,7 +167,42 @@ class EngineCapabilities:
             entries.append('detection confidence')
         if self.recognition_confidence:
             entries.append('recognition confidence')
+        for name in ('regions', 'region_bounding_boxes', 'polygons', 'reading_order', 'orientation'):
+            if getattr(self, name):
+                entries.append(name.replace('_', ' '))
+        if self.class_labels:
+            entries.append('labels: ' + ', '.join(self.class_labels))
+        if self.inferred:
+            entries.append('inferred: ' + ', '.join(self.inferred))
         return ', '.join(entries) if entries else 'none'
+
+
+@dataclass
+class LayoutRegion:
+    """Original-image geometry, independent of whether a region is OCRed."""
+    id: str
+    bounding_box: BoundingBox
+    source: str
+    kind: str = 'region'
+    class_label: Optional[str] = None
+    class_index: Optional[int] = None
+    confidence: Optional[float] = None
+    polygon: Optional[List[List[float]]] = None
+    mask: Optional[dict] = None
+    parent_ids: List[str] = field(default_factory=list)
+    metadata: dict = field(default_factory=dict)
+
+
+def encode_mask(mask, origin=(0, 0)) -> dict:
+    """Lossless, compact mask transport; no thresholding of soft masks."""
+    array = np.ascontiguousarray(mask)
+    if array.dtype.kind not in 'buif' or array.ndim != 2:
+        raise ValueError('A mask must be a two-dimensional numeric array')
+    return {
+        'encoding': 'zlib+base64', 'dtype': array.dtype.str,
+        'shape': list(array.shape), 'origin': list(origin),
+        'data': base64.b64encode(zlib.compress(array.tobytes())).decode('ascii'),
+    }
 
 
 @dataclass
@@ -147,6 +212,8 @@ class OcrResult:
     engine_capabilities: EngineCapabilities
     paragraphs: List[Paragraph] = field(default_factory=list)
     whole_image_texts: Optional[List[str]] = None  # Recognizer-only pipelines (no coordinates) fill this instead
+    layout_regions: List[LayoutRegion] = field(default_factory=list)
+    diagnostics: List[dict] = field(default_factory=list)
 
 
 @dataclass
@@ -169,6 +236,7 @@ class DetectionData:
     reading_order: Optional[int] = None  # Suggested position in reading order, if the detector knows it
     crop: Optional[np.ndarray] = None  # Cropped region (filled by the pipeline, or pre-rectified by the detector)
     metadata: Optional[dict] = None  # Engine-specific extras (e.g. predicted character counts)
+    crop_transform: Optional[np.ndarray] = None  # crop pixels -> input-image pixels (3x3 homography)
 
 
 @dataclass
@@ -177,6 +245,7 @@ class OcrDetectionResult:
     image_properties: ImageProperties
     detections: List[DetectionData] = field(default_factory=list)
     capabilities: Optional[EngineCapabilities] = None
+    mask: Optional[np.ndarray] = None  # Page-level semantic mask, not one copy per line
 
 
 @dataclass

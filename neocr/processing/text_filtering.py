@@ -21,6 +21,7 @@ class TextFiltering:
         self.merge_close_paragraphs = settings.merge_close_paragraphs
         self.support_center_aligned_text = settings.support_center_aligned_text
         self.debug_filtering = config.get_general('uwu')
+        self.regex_filter = settings.regex_filter
         self.last_frame_data = (None, None)
         self.last_last_frame_data = (None, None)
         self.stable_frame_data = None
@@ -79,7 +80,7 @@ class TextFiltering:
             r'[a-zA-Z\u00C0-\u00FF\u0100-\u017F\u0180-\u024F\u0250-\u02AF\u1D00-\u1D7F\u1D80-\u1DBF\u1E00-\u1EFF\u2C60-\u2C7F\uA720-\uA7FF\uAB30-\uAB6F]')
 
     def _get_manual_regex_filter(self):
-        manual_regex_filter = config.get_general('screen_capture_regex_filter')
+        manual_regex_filter = self.regex_filter
         if manual_regex_filter:
             try:
                 return re.compile(manual_regex_filter)
@@ -409,11 +410,8 @@ class TextFiltering:
             # Order rows from top to bottom and flatten
             final_paragraphs = self._flatten_rows_to_paragraphs(reordered_rows)
 
-        return OcrResult(
-            image_properties=ocr_result.image_properties,
-            engine_capabilities=ocr_result.engine_capabilities,
-            paragraphs=final_paragraphs
-        )
+        from dataclasses import replace
+        return replace(ocr_result, paragraphs=final_paragraphs)
 
     def _create_line_dicts(self, ocr_result, filter_text):
         lines = []

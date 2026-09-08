@@ -77,6 +77,7 @@ def _sync_active_engine_config():
             active['detector'] = pipeline.detector.name if pipeline.detector is not None else None
             active['recognizer'] = pipeline.recognizer.name if pipeline.recognizer is not None else None
             active['unified'] = pipeline.unified.name if pipeline.unified is not None else None
+            active['region_detector'] = pipeline.region_detector.name if pipeline.region_detector is not None else None
         set_active_engine_config(active)
     except Exception:
         pass

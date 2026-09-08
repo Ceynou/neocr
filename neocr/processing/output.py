@@ -11,7 +11,7 @@ import re
 import sys
 import threading
 import time
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime
 from pathlib import Path
 
@@ -166,11 +166,11 @@ class OutputResult:
         return self._filterings[key]
 
     def _post_process(self, text, settings: Settings):
-        import jaconv
+        def separator(value):
+            return value.replace('\\r', '\r').replace('\\n', '\n').replace('\\t', '\t')
 
-        line_separator = '' if settings.join_lines else settings.line_separator.encode().decode('unicode_escape')
-        paragraph_separator = '' if settings.join_paragraphs else settings.paragraph_separator.encode().decode('unicode_escape')
-        filtering = self._get_filtering(settings)
+        line_separator = '' if settings.join_lines else separator(settings.line_separator)
+        paragraph_separator = '' if settings.join_paragraphs else separator(settings.paragraph_separator)
 
         paragraphs = []
 
@@ -182,24 +182,13 @@ class OutputResult:
                     paragraphs.append(paragraph)
                     current_paragraph = []
                 continue
-            line = line.replace('…', '...')
-            line = re.sub('[・.]{2,}', lambda x: (x.end() - x.start()) * '.', line)
-            is_cj_text = filtering.cj_regex.search(line)
-            if is_cj_text:
-                line = ''.join(line.split())
-                if settings.normalization_h2z:
-                    line = jaconv.h2z(line, ascii=True, digit=True)
-                current_paragraph.append(line)
-            else:
-                current_paragraph.append(re.sub(r'\s+', ' ', line).strip())
+            current_paragraph.append(line)
 
         if current_paragraph:
             paragraph = line_separator.join(current_paragraph)
             paragraphs.append(paragraph)
 
-        text = paragraph_separator.join(paragraphs)
-        text = normalize_text(text, settings)
-        return text
+        return paragraph_separator.join(paragraphs)
 
     def _extract_lines_from_result(self, result_data, settings):
         lines = []
@@ -260,14 +249,12 @@ class OutputResult:
                 file_name = datetime.now().strftime('%Y-%m-%d-%H-%M-%S')
             extension = '.json' if settings.output_format == 'json' else '.txt'
             file_path = Path(self.write_to) / (str(file_name) + extension)
-            with file_path.open('a', encoding='utf-8') as f:
+            with file_path.open('w' if settings.output_format == 'json' else 'a', encoding='utf-8') as f:
                 f.write(string)
 
     def __call__(self, img_or_path, screen_capture_properties, filter_text, auto_pause, notify, request_config=None, request_settings=None):
         engine_index_local = state.engine_index
-        engine_instance = state.engine_instances[engine_index_local]
-        if request_config is not None:
-            engine_instance = request_config
+        engine_instance = request_config if request_config is not None else state.engine_instances[engine_index_local]
         settings = request_settings or getattr(engine_instance, 'settings', None) or Settings()
         two_pass_processing_active = False
         result_data = None
@@ -331,7 +318,7 @@ class OutputResult:
                 processing_time = self.previous_processing_time
             else:
                 start_time = time.monotonic()
-                res, result_data = engine_instance(img_or_path)
+                res, result_data = engine_instance(img_or_path, settings=settings)
                 end_time = time.monotonic()
                 processing_time = end_time - start_time
                 if filter_text and (not two_pass_processing_active) and res:
@@ -345,14 +332,20 @@ class OutputResult:
             if state.auto_pause_handler and auto_pause:
                 state.auto_pause_handler.stop_timer()
             logger.opt(colors=True).warning(f'<cyan>{engine_name}</> reported an error after {processing_time:0.03f}s: {{}}', result_data)
-            return
+            if self.write_to == 'websocket' and state.websocket_server_thread:
+                state.websocket_server_thread.send_text(json.dumps({'type': 'error', 'pipeline': engine_instance.name,
+                                                                   'message': str(result_data)}))
+            return False
 
         from ..pipeline.data_types import OcrResult
         if isinstance(result_data, OcrResult):
             if result_data.paragraphs or result_data.whole_image_texts is None:
                 if screen_capture_properties:
+                    result_data = replace(result_data, image_properties=replace(result_data.image_properties))
                     x, y, window_handle, window_x, window_y, window_scale = screen_capture_properties
                     if window_scale != 1:
+                        result_data.image_properties.source_width = result_data.image_properties.width
+                        result_data.image_properties.source_height = result_data.image_properties.height
                         result_data.image_properties.width = int(result_data.image_properties.width * window_scale)
                         result_data.image_properties.height = int(result_data.image_properties.height * window_scale)
                     if x is not None and y is not None:
@@ -363,8 +356,8 @@ class OutputResult:
                     if window_x is not None and window_y is not None:
                         result_data.image_properties.window_x = int(window_x)
                         result_data.image_properties.window_y = int(window_y)
-                if settings.reorder_text:
-                    result_data = self._get_filtering(settings).order_paragraphs_and_lines(result_data, filter_text)
+                # Pipeline processing already orders/normalizes structured text.
+                # Rebuilding the tree here discarded polygons, classes, masks and IDs.
                 result_data_text = self._extract_lines_from_result(result_data, settings)
             else:
                 result_data_text = result_data.whole_image_texts
@@ -396,7 +389,7 @@ class OutputResult:
 
             logger.opt(colors=True).info(f'Text recognized in {processing_time:0.03f}s using <cyan>{engine_name}</>{{}}', log_message)
 
-        if notify and self.notifications:
+        if notify and self.notifications and state.notifier:
             state.notifier.send(title='neocr', message='Text recognized: ' + output_text, urgency=get_notification_urgency())
 
         self._send_output(img_or_path, output_string, settings)
@@ -406,3 +399,4 @@ class OutputResult:
                 state.auto_pause_handler.start_timer()
             else:
                 state.auto_pause_handler.stop_timer()
+        return True

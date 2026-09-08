@@ -129,7 +129,7 @@ class MeikiDetector(BaseDetector):
     def _detect(self, img: Image.Image) -> OcrDetectionResult:
         w_orig, h_orig = img.size
         tensor, scale = self._preprocess(img)
-        orig_target_sizes = np.array([[w_orig, h_orig]], dtype=np.int64)
+        orig_target_sizes = np.array([[self.input_width / scale, self.input_height / scale]], dtype=np.int64)
         inputs = {
             self.session.get_inputs()[0].name: tensor,
             self.session.get_inputs()[1].name: orig_target_sizes,

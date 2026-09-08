@@ -1,679 +1,434 @@
-"""
-Pipeline assembly: pair any detector with any recognizer, or run a unified
-engine end-to-end.
+"""Detection, recognition and original-image layout assembly.
 
-The OcrPipeline is what the rest of the application calls. It normalizes
-the legacy (bool, data) calling convention, performs generic crop
-preprocessing (contact/uniform padding), maps recognizer-local symbol and
-word boxes into global normalized coordinates, and groups detections into
-lines/paragraphs using the detector's grouping hints when available.
+All processing is pipeline-local. Layout detections survive independently of
+text selection, recognition, ordering, and optional ruby/duplicate filtering.
 """
 
 import inspect
-from typing import List, Optional
+import math
+from copy import deepcopy
+from dataclasses import replace
 
+import numpy as np
 from loguru import logger
 from PIL import Image
 
 from .data_types import (
-    BoundingBox,
-    DetectionData,
-    EngineCapabilities,
-    ImageProperties,
-    Line,
-    OcrResult,
-    Paragraph,
-    Symbol,
-    Word,
-    RecognitionData,
+    BoundingBox, DetectionData, EngineCapabilities, ImageProperties, LayoutRegion,
+    Line, OcrDetectionResult, OcrResult, Paragraph, Word, encode_mask,
 )
-from .settings import Settings, LAYERABLE_DEFAULTS, merge_settings, model_settings_layer
+from .geometry import (
+    area, covered_fraction, intersection, map_local_box, pixel_rect, rect_box,
+    restore_box, transform_points,
+)
+from .postprocessing import process_result
+from .settings import Settings, merge_settings, recommended_processing
 from .utils import contact_pad_boxes, input_to_pil_image, merge_bounding_boxes
 
 
 class OcrPipeline:
-    """
-    A runnable OCR configuration.
-
-    Either `unified` is set (single-pass engine) or a `detector` +
-    `recognizer` pair (two-step crop pipeline). With only a recognizer,
-    the full image is passed as a single crop.
-    """
-
-    def __init__(self, detector=None, recognizer=None, unified=None, language: str = 'ja',
-                 name_override: Optional[str] = None, settings: Optional[Settings] = None,
-                 model_layers: Optional[List[dict]] = None, region_detector=None):
-        self.detector = detector
-        self.recognizer = recognizer
-        self.unified = unified
+    def __init__(self, detector=None, recognizer=None, unified=None, language='ja',
+                 name_override=None, settings=None, model_layers=None, region_detector=None):
+        self.detector, self.recognizer, self.unified = detector, recognizer, unified
         self.region_detector = region_detector
-        self.language = language
-        self.model_layers = model_layers or []
-        self.settings = settings or merge_settings({'language': language}, model_layers=self.model_layers)
-
-        if unified is not None:
-            self.name = name_override or unified.name
-            self.readable_name = unified.readable_name
-            self.local = unified.local
-            self.threading_support = unified.threading_support
-            self.capabilities = unified.capabilities
-            self.available = unified.available
-        else:
-            if region_detector is not None:
-                self._validate_cascade(region_detector, detector)
-                self.name = name_override or '+'.join(n for n in (
-                    region_detector.name, detector.name if detector else None,
-                    recognizer.name if recognizer else None) if n)
-                self.readable_name = f'{region_detector.readable_name} → ' + (f'{detector.readable_name} + {recognizer.readable_name}' if detector else recognizer.readable_name)
-                self.local = all(e.local for e in (region_detector, detector, recognizer) if e is not None)
-                self.threading_support = all(e.threading_support for e in (region_detector, detector, recognizer) if e is not None)
-                self.capabilities = self._cascade_capabilities(region_detector, detector, recognizer)
-                self.available = bool((detector is None or detector.available) and (recognizer is not None and recognizer.available) and region_detector.available)
-                self.region_metadata = {}
-            else:
-                det_name = detector.readable_name if detector else 'full image'
-                rec_name = recognizer.readable_name if recognizer else 'no recognizer'
-                self.name = name_override or '+'.join(n for n in (
-                    (detector.name if detector else None),
-                    (recognizer.name if recognizer else None),
-                ) if n)
-                self.readable_name = f'{det_name} + {rec_name}'
-                self.local = all(e.local for e in (detector, recognizer) if e is not None)
-                self.threading_support = all(e.threading_support for e in (detector, recognizer) if e is not None)
-                self.capabilities = self._merged_capabilities(detector, recognizer)
-                self.available = bool((detector is None or detector.available) and (recognizer is not None and recognizer.available))
-
-    @staticmethod
-    def _paragraph_text(p) -> str:
-        import re
-        text = ''.join((l.text or '') for l in p.lines)
-        text = text.replace('…', '...')
-        text = re.sub('[・.]{2,}', lambda x: (x.end() - x.start()) * '.', text)
-        return re.sub(r'\s+', '', text)
-
-    def _dedup_paragraphs_text(self, result: OcrResult):
-        """
-        Text-aware paragraph dedup (cascade output hygiene): for
-        overlapping paragraphs whose texts largely share characters, keep
-        the longer (more complete) read and drop the shorter one —
-        typically whole-block fallbacks vs fragmented line reads.
-        """
-        from collections import Counter
-
-        paras = result.paragraphs
-        removed = set()
-        for i in range(len(paras)):
-            if i in removed:
-                continue
-            for j in range(i + 1, len(paras)):
-                if j in removed:
-                    continue
-                b1, b2 = paras[i].bounding_box, paras[j].bounding_box
-                ix = max(0.0, min(b1.right, b2.right) - max(b1.left, b2.left))
-                iy = max(0.0, min(b1.bottom, b2.bottom) - max(b1.top, b2.top))
-                inter = ix * iy
-                if inter <= 0:
-                    continue
-                smaller = min(b1.width * b1.height, b2.width * b2.height)
-                if inter / max(smaller, 1e-9) < 0.15:
-                    continue
-                t1, t2 = self._paragraph_text(paras[i]), self._paragraph_text(paras[j])
-                if not t1 or not t2:
-                    continue
-                shorter_i = i if len(t1) <= len(t2) else j
-                longer_i = j if shorter_i == i else i
-                shorter, longer = (t1, t2) if shorter_i == i else (t2, t1)
-                common = sum((Counter(shorter) & Counter(longer)).values())
-                if not shorter or common / len(shorter) < 0.6:
-                    continue
-                if len(longer) > len(shorter):
-                    removed.add(shorter_i)
-                elif len(longer) >= 0.8 * len(shorter):
-                    # near-identical reads of the same text: keep the
-                    # non-fallback one; otherwise keep the first
-                    fb_i = (i if (paras[i].detection_metadata or {}).get('fallback') else None)
-                    fb_j = (j if (paras[j].detection_metadata or {}).get('fallback') else None)
-                    if fb_i is not None:
-                        removed.add(i)
-                    elif fb_j is not None:
-                        removed.add(j)
-                    else:
-                        removed.add(j)
-        if removed:
-            result.paragraphs = [p for k, p in enumerate(paras) if k not in removed]
-            logger.debug(f'Text dedup removed {len(removed)} overlapping paragraph(s)')
-
-    def _filter_standalone_annotations(self, result: OcrResult):
-        """
-        Drop standalone furigana/tiny annotation paragraphs that the
-        reorder-based furigana filter cannot see (no larger sibling in the
-        same paragraph): tiny height relative to the page median line
-        height and very short text. Gated by the furigana_filter setting.
-        """
-        if not self.settings.furigana_filter:
-            return
-        heights = sorted(
-            (l.bounding_box.height or 0) * (result.image_properties.height or 1)
-            for p in result.paragraphs for l in p.lines
+        if unified is not None and any(e is not None for e in (region_detector, detector, recognizer)):
+            raise ValueError('A unified engine cannot be combined with detector/recognizer stages')
+        if region_detector is not None:
+            self._validate_cascade(region_detector, detector)
+        if unified is None and recognizer is None:
+            raise ValueError('A pipeline requires a recognizer or unified engine')
+        engines = [e for e in (region_detector, detector, recognizer, unified) if e is not None]
+        self.settings = settings or merge_settings(
+            recommendations=recommended_processing(detector, recognizer, unified, region_detector),
+            pipeline_layer={'language': language},
         )
-        if not heights:
-            return
-        median_h = heights[len(heights) // 2]
-        if median_h <= 0:
-            return
-        kept = []
-        removed = 0
-        for p in result.paragraphs:
-            text = self._paragraph_text(p)
-            para_h = max(((l.bounding_box.height or 0) for l in p.lines), default=0) * (result.image_properties.height or 1)
-            if para_h < 0.45 * median_h and len(text) <= 4:
-                removed += 1
-                continue
-            kept.append(p)
-        if removed:
-            result.paragraphs = kept
-            logger.debug(f'Annotation filter removed {removed} tiny paragraph(s)')
+        self.language = self.settings.language
+        self.name = name_override or '+'.join(e.name for e in engines)
+        self.readable_name = ' + '.join(e.readable_name for e in engines)
+        self.local = all(getattr(e, 'local', True) for e in engines)
+        self.threading_support = all(getattr(e, 'threading_support', False) for e in engines)
+        self.available = all(getattr(e, 'available', True) for e in engines)
+        self.capabilities = (deepcopy(unified.capabilities) if unified else
+                             self._cascade_capabilities(region_detector, detector, recognizer) if region_detector else
+                             self._merged_capabilities(detector, recognizer))
 
     @staticmethod
     def _validate_cascade(region_detector, detector):
         if detector is None:
-            raise ValueError('region_detector requires a line detector (docs/specs/detector-cascades.md §1)')
-        if getattr(region_detector, 'detection_granularity', 'line') != 'region':
-            logger.warning(f'{region_detector.readable_name} is a line-level detector; using it as region detector wastes its line output')
+            raise ValueError('A region detector requires a line detector')
         if getattr(detector, 'detection_granularity', 'line') == 'region':
-            raise ValueError(f'{detector.readable_name} is a region-level detector and cannot serve as the line detector in a cascade')
+            raise ValueError(f'{detector.readable_name} does not provide individual text lines')
 
     @staticmethod
-    def _cascade_capabilities(region_detector, detector, recognizer) -> EngineCapabilities:
-        rec_caps = recognizer.capabilities if recognizer is not None else None
-        det_caps = detector.capabilities if detector is not None else None
-        reg_caps = region_detector.capabilities
-        return EngineCapabilities(
-            symbols=rec_caps.symbols if rec_caps else False,
-            symbol_bounding_boxes=(rec_caps.symbol_bounding_boxes and det_caps.line_bounding_boxes) if rec_caps and det_caps else False,
-            words=rec_caps.words if rec_caps else False,
-            word_bounding_boxes=(rec_caps.word_bounding_boxes and det_caps.line_bounding_boxes) if rec_caps and det_caps else False,
-            lines=(det_caps.lines or (rec_caps.lines if rec_caps else False)) if det_caps else (rec_caps.lines if rec_caps else False),
-            line_bounding_boxes=det_caps.line_bounding_boxes if det_caps else False,
-            paragraphs=True,
-            paragraph_bounding_boxes=True,
-            masks=reg_caps.masks or (det_caps.masks if det_caps else False),
-            classes=reg_caps.classes,
-            detection_confidence=reg_caps.detection_confidence or (det_caps.detection_confidence if det_caps else False),
-            recognition_confidence=rec_caps.recognition_confidence if rec_caps else False,
-        )
-
-    def _run_cascade(self, img: Image.Image) -> 'OcrDetectionResult':
-        """
-        Region + line cascade via full-image assignment
-        (docs/specs/detector-cascades.md §2, assignment variant):
-
-        1. region detector on the full image (boxes optionally shrunk
-           toward their center by `region_shrink`);
-        2. line detector on the full image at its native scale;
-        3. each line is assigned to the region containing most of its
-           area (>= 50%); lines outside every region are dropped;
-        4. regions without lines fall back to a whole-region detection.
-
-        Running the line detector once on the full image keeps its
-        native quality (region crops re-scale the input and fragment
-        lines); regions act as gates and paragraph groups.
-        """
-        from .data_types import ImageProperties, OcrDetectionResult
-
-        width, height = img.size
-        region_result = self.region_detector.detect_bboxes(img)
-        regions = region_result.detections
-        if not regions:
-            return OcrDetectionResult(image_properties=ImageProperties(width=width, height=height), detections=[])
-
-        shrink = self.settings.region_shrink
-        region_boxes = []
-        for d in regions:
-            xs = [p[0] for p in d.polygon] if d.polygon else [d.bounding_box.left * width, d.bounding_box.right * width]
-            ys = [p[1] for p in d.polygon] if d.polygon else [d.bounding_box.top * height, d.bounding_box.bottom * height]
-            x1, y1, x2, y2 = min(xs), min(ys), max(xs), max(ys)
-            if shrink != 1.0:
-                cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
-                w, h = (x2 - x1) * shrink, (y2 - y1) * shrink
-                x1, y1, x2, y2 = cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2
-            region_boxes.append([x1, y1, x2, y2])
-
-        line_result = self.detector.detect_bboxes(img) if self.detector is not None else None
-        lines = line_result.detections if line_result is not None else []
-
-        def line_box(d):
-            if d.polygon:
-                xs = [p[0] for p in d.polygon]
-                ys = [p[1] for p in d.polygon]
-                return min(xs), min(ys), max(xs), max(ys)
-            b = d.bounding_box
-            return b.left * width, b.top * height, b.right * width, b.bottom * height
-
-        detections = []
-        assigned_counts = [0] * len(region_boxes)
-        assigned_area = [0.0] * len(region_boxes)
-        for d in lines:
-            lx1, ly1, lx2, ly2 = line_box(d)
-            line_area = max(1e-9, (lx2 - lx1) * (ly2 - ly1))
-            best_region, best_cover = -1, 0.0
-            for i, (rx1, ry1, rx2, ry2) in enumerate(region_boxes):
-                ix = max(0.0, min(lx2, rx2) - max(lx1, rx1))
-                iy = max(0.0, min(ly2, ry2) - max(ly1, ry1))
-                cover = ix * iy / line_area
-                if cover > best_cover:
-                    best_cover, best_region = cover, i
-            if best_region < 0 or best_cover < 0.5:
-                continue  # orphan line: outside every region
-            assigned_counts[best_region] += 1
-            rx1, ry1, rx2, ry2 = region_boxes[best_region]
-            ix = max(0.0, min(lx2, rx2) - max(lx1, rx1))
-            iy = max(0.0, min(ly2, ry2) - max(ly1, ry1))
-            assigned_area[best_region] += ix * iy
-            det = DetectionData(
-                bounding_box=d.bounding_box,
-                polygon=d.polygon,
-                confidence=d.confidence,
-                group_id=best_region,
-                line_id=d.line_id if d.line_id is not None else d.group_id,
-                is_vertical=d.is_vertical,
-                crop=d.crop,
-                metadata={**(d.metadata or {}), 'subgroup': d.group_id},
-            )
-            detections.append(det)
-
-        fallback_min_conf = self.settings.region_fallback_min_conf
-        # fallback candidates: unassigned regions not already covered by
-        # assigned-line text, above the confidence gate, highest conf first
-        candidates = []
-        for i, (region, (x1, y1, x2, y2)) in enumerate(zip(regions, region_boxes)):
-            if assigned_counts[i] > 0:
-                continue
-            if region.confidence is not None and region.confidence < fallback_min_conf:
-                continue
-            region_area = max(1e-9, (x2 - x1) * (y2 - y1))
-            if assigned_area[i] / region_area >= self.settings.region_fallback_coverage:
-                continue  # text already read via assigned lines
-            candidates.append((region.confidence or 0.0, i, region, (x1, y1, x2, y2)))
-        candidates.sort(key=lambda c: -c[0])
-        kept_fallbacks = []
-        for conf, i, region, (x1, y1, x2, y2) in candidates:
-            duplicate = False
-            for _, _, _, (kx1, ky1, kx2, ky2) in kept_fallbacks:
-                ix = max(0.0, min(x2, kx2) - max(x1, kx1))
-                iy = max(0.0, min(y2, ky2) - max(y1, ky1))
-                inter = ix * iy
-                if inter <= 0:
-                    continue
-                smaller = min((x2 - x1) * (y2 - y1), (kx2 - kx1) * (ky2 - ky1))
-                if inter / smaller > self.settings.region_fallback_overlap:
-                    duplicate = True
-                    break
-            if duplicate:
-                continue
-            kept_fallbacks.append((conf, i, region, (x1, y1, x2, y2)))
-        self._fallback_groups = {i for _, i, _, _ in kept_fallbacks}
-        for conf, i, region, (x1, y1, x2, y2) in kept_fallbacks:
-            detections.append(DetectionData(
-                bounding_box=region.bounding_box,
-                polygon=[[float(x1), float(y1)], [float(x2), float(y1)], [float(x2), float(y2)], [float(x1), float(y2)]],
-                class_label=region.class_label,
-                class_index=region.class_index,
-                confidence=region.confidence,
-                group_id=i,
-                is_vertical=region.is_vertical,
-                metadata={'empty_region': True},
-            ))
-
-        self.region_metadata = {
-            i: {'class_label': d.class_label, 'class_index': d.class_index,
-                'confidence': d.confidence, 'polygon': d.polygon}
-            for i, d in enumerate(regions)
-        }
-        return OcrDetectionResult(
-            image_properties=ImageProperties(width=width, height=height),
-            detections=detections,
-        )
-
-    @staticmethod
-    def _clamp_polygon(polygon, x1, y1, x2, y2):
-        return [[min(max(px, x1), x2), min(max(py, y1), y2)] for px, py in polygon]
-
-    @staticmethod
-    def _merged_capabilities(detector, recognizer) -> EngineCapabilities:
-        det_caps = detector.capabilities if detector is not None else None
-        rec_caps = recognizer.capabilities if recognizer is not None else None
-        if det_caps is None and rec_caps is None:
-            return EngineCapabilities(
-                symbols=False, symbol_bounding_boxes=False, words=False, word_bounding_boxes=False,
-                lines=False, line_bounding_boxes=False, paragraphs=False, paragraph_bounding_boxes=False)
-        if det_caps is None:
-            return rec_caps
-        if rec_caps is None:
-            return det_caps
-        return EngineCapabilities(
-            symbols=rec_caps.symbols,
-            symbol_bounding_boxes=rec_caps.symbol_bounding_boxes and det_caps.line_bounding_boxes,
-            words=rec_caps.words,
-            word_bounding_boxes=rec_caps.word_bounding_boxes and det_caps.line_bounding_boxes,
-            lines=det_caps.lines or rec_caps.lines,
-            line_bounding_boxes=det_caps.line_bounding_boxes,
-            paragraphs=det_caps.paragraphs,
-            paragraph_bounding_boxes=det_caps.paragraph_bounding_boxes,
-            masks=det_caps.masks,
-            classes=det_caps.classes,
-            detection_confidence=det_caps.detection_confidence,
-            recognition_confidence=rec_caps.recognition_confidence,
-        )
-
-    def __call__(self, img) -> tuple:
-        """Legacy-compatible entry point: returns (True, OcrResult|list) or (False, error)."""
-        try:
-            if self.unified is not None:
-                result = self.unified.read_full_image(img)
-                return (True, result)
-            return (True, self.run(img))
-        except RuntimeError as e:
-            return (False, str(e))
-        except Exception as e:
-            logger.opt(exception=True).debug(f'Pipeline {self.name} failed: {e}')
-            return (False, str(e))
-
-    # ------------------------------------------------------------------
-
-    def run(self, image) -> OcrResult:
-        """Detect -> crop -> recognize -> assemble."""
-        img, is_path = input_to_pil_image(image)
-        if not img:
-            raise RuntimeError('Invalid image provided')
-        try:
-            trim_offset = None
-            original_size = img.size
-            if self.settings.trim_margins:
-                from .trim import trim_bbox, trim_image
-                bbox = trim_bbox(img, self.settings.trim_threshold)
-                if bbox is not None:
-                    trim_offset = (bbox[0], bbox[1])
-                    trimmed_size = (bbox[2] - bbox[0], bbox[3] - bbox[1])
-                    img = trim_image(img, self.settings.trim_threshold)
-                else:
-                    trimmed_size = original_size
-            else:
-                trimmed_size = original_size
-            if self.detector is None:
-                return self._recognize_whole_image(img)
-            if self.region_detector is not None:
-                detection_result = self._run_cascade(img)
-            else:
-                detection_result = self.detector.detect_bboxes(img)
-            detections = self._sort_detections(detection_result.detections)
-            detection_result.detections = detections
-            # crops and recognition run in the trimmed frame
-            crops = self._make_crops(img, detections)
-            if not detections:
-                if trim_offset is not None:
-                    self._untrim(detection_result, trim_offset, trimmed_size, original_size)
-                return OcrResult(
-                    image_properties=detection_result.image_properties,
-                    engine_capabilities=self.capabilities,
-                    paragraphs=[],
-                )
-            text_result = self.recognizer.recognize_texts(img, crops, detections)
-            # geometry maps back to the original frame only for assembly/output
-            if trim_offset is not None:
-                self._untrim(detection_result, trim_offset, trimmed_size, original_size)
-            assembled = self._assemble(detection_result, text_result.results)
-            self._dedup_paragraphs_text(assembled)
-            self._filter_standalone_annotations(assembled)
-            return assembled
-        finally:
-            if is_path:
-                img.close()
-
-    def _untrim(self, detection_result, offset, trimmed_size, original_size):
-        """Map normalized trimmed-frame coordinates back to the original frame."""
-        ox, oy = offset
-        tw, th = trimmed_size
-        ow, oh = original_size
-        for d in detection_result.detections:
-            b = d.bounding_box
-            cx_px = b.center_x * tw + ox
-            cy_px = b.center_y * th + oy
-            d.bounding_box = BoundingBox(
-                center_x=cx_px / ow, center_y=cy_px / oh,
-                width=b.width * tw / ow, height=b.height * th / oh,
-                rotation_z=b.rotation_z)
-            if d.polygon:
-                d.polygon = [[px * tw + ox, py * th + oy] for px, py in d.polygon]
-        detection_result.image_properties.width = int(ow)
-        detection_result.image_properties.height = int(oh)
-        for meta in getattr(self, 'region_metadata', {}).values():
-            if meta.get('polygon'):
-                meta['polygon'] = [[px + ox, py + oy] for px, py in meta['polygon']]
-
-    def _recognize_whole_image(self, img: Image.Image) -> OcrResult:
-        text_result = self.recognizer.recognize_texts(img, [img])
-        result = OcrResult(
-            image_properties=ImageProperties(width=img.size[0], height=img.size[1]),
-            engine_capabilities=self.capabilities,
-            paragraphs=[],
-        )
-        # whole-image recognition has no coordinates: mimic the legacy
-        # non-coordinate engines by exposing the raw text list
-        result.whole_image_texts = [r.text for r in text_result.results]
+    def _merged_capabilities(detector, recognizer):
+        result = deepcopy(getattr(recognizer, 'capabilities', EngineCapabilities()))
+        det = getattr(detector, 'capabilities', EngineCapabilities())
+        for field in ('masks', 'classes', 'polygons', 'detection_confidence', 'reading_order',
+                      'orientation', 'regions', 'region_bounding_boxes'):
+            setattr(result, field, getattr(result, field) or getattr(det, field))
+        result.class_labels = list(dict.fromkeys(result.class_labels + det.class_labels))
+        result.inferred = list(dict.fromkeys(result.inferred + det.inferred))
+        result.line_bounding_boxes = bool(detector and det.line_bounding_boxes)
+        if getattr(detector, 'detection_granularity', None) == 'region':
+            result.lines = False
+            result.line_bounding_boxes = False
+            result.regions = result.region_bounding_boxes = True
+            result.inferred = list(dict.fromkeys(result.inferred + ['paragraph grouping']))
+        elif detector:
+            result.lines = det.lines
+        result.paragraphs = det.paragraphs
+        result.paragraph_bounding_boxes = det.paragraph_bounding_boxes
         return result
 
-    def _sort_detections(self, detections: List[DetectionData]) -> List[DetectionData]:
-        def sort_key(d: DetectionData):
-            group = d.group_id if d.group_id is not None else 10 ** 9
-            line = d.line_id if d.line_id is not None else 10 ** 9
-            return (d.reading_order if d.reading_order is not None else 10 ** 9, group, line, d.bounding_box.top, d.bounding_box.left)
-        return sorted(detections, key=sort_key)
+    @staticmethod
+    def _cascade_capabilities(region_detector, detector, recognizer):
+        result = OcrPipeline._merged_capabilities(detector, recognizer)
+        region = region_detector.capabilities
+        for field in ('masks', 'classes', 'regions', 'region_bounding_boxes', 'polygons', 'detection_confidence'):
+            setattr(result, field, getattr(result, field) or getattr(region, field))
+        result.inferred = list(dict.fromkeys(result.inferred + region.inferred + ['region-to-line association', 'paragraph grouping']))
+        result.class_labels = list(dict.fromkeys(result.class_labels + region.class_labels))
+        return result
 
-    def _make_crops(self, img: Image.Image, detections: List[DetectionData]) -> List[Image.Image]:
-        crops = []
-        polys = [d.polygon for d in detections]
-        pad_mode = self.settings.crop_padding_mode
-        pad_ratio = self.settings.crop_padding_ratio
-        # fallback (whole-region) detections crop their region box raw:
-        # region boxes are already generous and padding feeds overcropping
-        pad_eligible = [i for i, d in enumerate(detections)
-                        if not (d.metadata or {}).get('empty_region')]
-        padded = None
-        if pad_mode != 'none' and pad_eligible and all(polys[i] is not None for i in pad_eligible):
-            xyxys = []
-            for i in pad_eligible:
-                p = polys[i]
-                xs = [pt[0] for pt in p]
-                ys = [pt[1] for pt in p]
-                xyxys.append([min(xs), min(ys), max(xs), max(ys)])
-            if pad_mode == 'contact':
-                padded_boxes = contact_pad_boxes(xyxys, img.size[0], img.size[1], pad_ratio)
+    def __call__(self, image, *, settings=None):
+        try:
+            return True, self.run(image, settings=settings)
+        except Exception as error:
+            logger.opt(exception=True).debug(f'Pipeline {self.name} failed: {error}')
+            return False, str(error)
+
+    @staticmethod
+    def _is_text(engine, detection):
+        label = detection.class_label
+        classes = getattr(engine, 'text_classes', None)
+        if isinstance(classes, str):
+            classes = {c.strip() for c in classes.split(',')}
+        if classes is not None:
+            return label in classes or detection.class_index in classes
+        return (label is None or label in ('text', 'text_block', 'text-region', 'line', 'sfx', 'onomatopoeia')
+                or label.startswith('line_'))
+
+    def _detect(self, engine, image):
+        result = engine.detect_bboxes(image)
+        if isinstance(result, list):
+            result = OcrDetectionResult(ImageProperties(*image.size), result)
+        if not isinstance(result, OcrDetectionResult):
+            raise TypeError(f'{engine.name}.detect_bboxes must return detections or OcrDetectionResult')
+        # Do not mutate an engine-owned result or its cached detections.
+        return replace(result, detections=[replace(d, metadata=dict(d.metadata or {})) for d in result.detections])
+
+    @staticmethod
+    def _layout(result, source, stage, content_size, original_size, offset):
+        layout = []
+        for index, detection in enumerate(result.detections):
+            identifier = f'{stage}:{index}'
+            detection.metadata['layout_id'] = identifier
+            polygon = ([[float(x + offset[0]), float(y + offset[1])] for x, y in detection.polygon]
+                       if detection.polygon else None)
+            label = detection.class_label
+            kind = {'frame': 'panel', 'bubble': 'balloon', 'text_block': 'text',
+                    'text-region': 'text', 'onomatopoeia': 'text', 'sfx': 'text'}.get(label, label or 'text')
+            if kind.startswith('line_'):
+                kind = 'text'
+            layout.append(LayoutRegion(
+                identifier, restore_box(detection.bounding_box, content_size, original_size, offset),
+                source, kind=kind, class_label=label, class_index=detection.class_index,
+                confidence=float(detection.confidence) if detection.confidence is not None else None,
+                polygon=polygon, mask=encode_mask(detection.mask, offset) if detection.mask is not None else None,
+                metadata={k: v for k, v in detection.metadata.items() if not k.startswith('layout_')},
+            ))
+        if result.mask is not None:
+            w, h = content_size
+            layout.append(LayoutRegion(
+                f'{stage}:mask', restore_box(BoundingBox(.5, .5, 1, 1), content_size, original_size, offset),
+                source, kind='text_mask', mask=encode_mask(result.mask, offset),
+                metadata={'scope': 'semantic', 'width': w, 'height': h},
+            ))
+        return layout
+
+    def _assign(self, regions, lines, size, settings):
+        boxes = [pixel_rect(r, size) for r in regions]
+        line_boxes = [pixel_rect(line, size) for line in lines]
+        assigned = []
+        group_sizes = [0] * len(regions)
+        for index, (line, box) in enumerate(zip(lines, line_boxes)):
+            candidates = []
+            for region_index, original in enumerate(boxes):
+                x1, y1, x2, y2 = original
+                cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
+                hw, hh = (x2 - x1) * settings.region_shrink / 2, (y2 - y1) * settings.region_shrink / 2
+                cover = area(intersection(box, (cx - hw, cy - hh, cx + hw, cy + hh))) / max(area(box), 1e-9)
+                if cover >= 0.5:
+                    candidates.append((cover, -area(original), region_index))
+            metadata = dict(line.metadata)
+            metadata['subgroup'] = line.group_id
+            if candidates:
+                group = max(candidates)[2]
+                group_sizes[group] += 1
+                metadata['parent_region_id'] = regions[group].metadata['layout_id']
+            elif settings.keep_unassigned_lines:
+                group = len(regions) + (line.group_id if line.group_id is not None else index)
+                metadata['unassigned'] = True
             else:
-                padded_boxes = []
-                for (x1, y1, x2, y2) in xyxys:
-                    pad = min(x2 - x1, y2 - y1) * pad_ratio
-                    padded_boxes.append([max(0, x1 - pad), max(0, y1 - pad), min(img.size[0], x2 + pad), min(img.size[1], y2 + pad)])
-            padded = dict(zip(pad_eligible, padded_boxes))
-
-        for i, d in enumerate(detections):
-            if d.crop is not None:
-                import numpy as np
-                crops.append(Image.fromarray(d.crop[:, :, :3] if d.crop.ndim == 3 else d.crop))
                 continue
-            if padded is not None and i in padded:
-                x1, y1, x2, y2 = [int(v) for v in padded[i]]
-                x1, y1 = max(0, x1), max(0, y1)
-                x2, y2 = min(img.size[0], x2), min(img.size[1], y2)
-                if x2 > x1 and y2 > y1:
-                    crops.append(img.crop((x1, y1, x2, y2)))
+            assigned.append(replace(line, group_id=group, metadata=metadata))
+
+        if settings.region_fallback == 'empty':
+            accepted = []
+            for index in sorted(range(len(regions)), key=lambda i: -(regions[i].confidence or 0)):
+                region = regions[index]
+                if group_sizes[index] or (region.confidence is not None and region.confidence < settings.region_fallback_min_conf):
                     continue
-            xs = [pt[0] for pt in d.polygon] if d.polygon else [d.bounding_box.left * img.size[0], d.bounding_box.right * img.size[0]]
-            ys = [pt[1] for pt in d.polygon] if d.polygon else [d.bounding_box.top * img.size[1], d.bounding_box.bottom * img.size[1]]
-            crops.append(img.crop((max(0, min(xs)), max(0, min(ys)), min(img.size[0], max(xs)), min(img.size[1], max(ys)))))
-        return crops
+                # Check ALL lines, not just those assigned to this region.
+                if covered_fraction(boxes[index], line_boxes) >= settings.region_fallback_coverage:
+                    continue
+                if any(area(intersection(boxes[index], other)) / max(min(area(boxes[index]), area(other)), 1e-9)
+                       > settings.region_fallback_overlap for other in accepted):
+                    continue
+                accepted.append(boxes[index])
+                assigned.append(replace(region, group_id=index, line_id=None, crop=None,
+                                        metadata={**region.metadata, 'fallback': True, 'granularity': 'region'}))
+        return assigned
 
-    def _assemble(self, detection_result, recognitions: List[RecognitionData]) -> OcrResult:
-        img_w = detection_result.image_properties.width
-        img_h = detection_result.image_properties.height
-
-        # group detections: one line per (group_id, line_id), paragraphs by group_id
-        lines_by_key = {}
-        paragraph_key = {}
-        for i, (detection, rec) in enumerate(zip(detection_result.detections, recognitions)):
-            # drop empty-region fallbacks whose recognition found no text
-            if (detection.metadata or {}).get('empty_region') and not rec.text.strip():
+    def _crop(self, image, detections, settings, page_mask=None):
+        crops, transforms, accepted = [], [], []
+        boxes = [pixel_rect(d, image.size) for d in detections]
+        padded = (contact_pad_boxes(boxes, *image.size, settings.crop_padding_ratio)
+                  if settings.crop_padding_mode == 'contact' else boxes)
+        for index, detection in enumerate(detections):
+            raw = boxes[index]
+            bounds = raw if detection.metadata.get('fallback') else padded[index]
+            if settings.crop_padding_mode == 'uniform' and not detection.metadata.get('fallback'):
+                pad = min(raw[2] - raw[0], raw[3] - raw[1]) * settings.crop_padding_ratio
+                bounds = raw[0] - pad, raw[1] - pad, raw[2] + pad, raw[3] + pad
+            x1, y1 = max(0, math.floor(bounds[0])), max(0, math.floor(bounds[1]))
+            x2, y2 = min(image.width, math.ceil(bounds[2])), min(image.height, math.ceil(bounds[3]))
+            if x2 <= x1 or y2 <= y1:
                 continue
-            group = detection.group_id if detection.group_id is not None else 10 ** 9 + i
-            line = detection.line_id if detection.line_id is not None else i
-            key = (group, line)
-            paragraph_key[key] = group
-            lines_by_key.setdefault(key, []).append((i, detection, rec))
+            if detection.crop is not None:
+                crop = detection.crop if isinstance(detection.crop, Image.Image) else Image.fromarray(detection.crop)
+                matrix = detection.crop_transform
+                if matrix is None:
+                    matrix = np.array([[(raw[2]-raw[0])/crop.width, 0, raw[0]],
+                                       [0, (raw[3]-raw[1])/crop.height, raw[1]], [0, 0, 1]])
+            elif settings.deskew and detection.polygon and len(detection.polygon) == 4:
+                import cv2
+                pts = np.asarray(detection.polygon, dtype=np.float32)
+                if settings.crop_padding_mode != 'none' and not detection.metadata.get('fallback'):
+                    # Expand inside the same contact-limited rectangle before rectification.
+                    pts[:, 0] = x1 + (pts[:, 0] - raw[0]) * (x2 - x1) / max(raw[2] - raw[0], 1e-9)
+                    pts[:, 1] = y1 + (pts[:, 1] - raw[1]) * (y2 - y1) / max(raw[3] - raw[1], 1e-9)
+                w = max(1, math.ceil(max(np.linalg.norm(pts[1]-pts[0]), np.linalg.norm(pts[2]-pts[3]))))
+                h = max(1, math.ceil(max(np.linalg.norm(pts[3]-pts[0]), np.linalg.norm(pts[2]-pts[1]))))
+                dest = np.float32([[0, 0], [w, 0], [w, h], [0, h]])
+                matrix = cv2.getPerspectiveTransform(dest, pts)
+                crop = Image.fromarray(cv2.warpPerspective(np.asarray(image.convert('RGB')),
+                                       np.linalg.inv(matrix), (w, h), borderValue=(255, 255, 255)))
+            else:
+                crop = image.crop((x1, y1, x2, y2)).convert('RGB')
+                matrix = np.array([[1, 0, x1], [0, 1, y1], [0, 0, 1]], dtype=float)
+            source_mask = detection.mask if detection.mask is not None else page_mask
+            if settings.mask_crops and source_mask is not None:
+                import cv2
+                mask = np.asarray(source_mask)
+                threshold = .5 if mask.dtype.kind == 'f' and mask.max() <= 1 else 0
+                if mask.shape != (image.height, image.width):
+                    mask = cv2.resize(mask.astype(np.float32), image.size)
+                local = cv2.warpPerspective(mask.astype(np.float32), np.linalg.inv(matrix), crop.size)
+                values = np.asarray(crop.convert('RGB')).copy()
+                values[local <= threshold] = 255
+                crop = Image.fromarray(values)
+            crops.append(crop)
+            transforms.append(matrix)
+            accepted.append(detection)
+        return accepted, crops, transforms
 
-        paragraphs = []
-        para_groups = {}
-        for key, entries in lines_by_key.items():
-            words = []
-            symbols = []
-            line_text_parts = []
-            writing_direction = None
-            for i, detection, rec in entries:
-                line_text_parts.append(rec.text)
-                if rec.is_vertical is not None:
-                    writing_direction = 'TOP_TO_BOTTOM' if rec.is_vertical else 'LEFT_TO_RIGHT'
-                # map crop-local symbol boxes to global normalized coords
-                offset_x = offset_y = 0.0
-                if detection.polygon:
-                    offset_x = min(p[0] for p in detection.polygon)
-                    offset_y = min(p[1] for p in detection.polygon)
-                for sym in (rec.symbols or []):
-                    box = sym.bounding_box
-                    symbols.append(Symbol(
-                        text=sym.text,
-                        bounding_box=BoundingBox(
-                            center_x=(box.center_x + offset_x) / img_w if img_w else 0,
-                            center_y=(box.center_y + offset_y) / img_h if img_h else 0,
-                            width=box.width / img_w if img_w else 0,
-                            height=box.height / img_h if img_h else 0,
-                        ),
-                        separator=sym.separator,
-                    ))
-                if rec.text:
-                    if symbols and not rec.words:
-                        words.append(Word(text=rec.text, bounding_box=detection.bounding_box, symbols=symbols))
-                        symbols = []
-                    else:
-                        words.append(Word(text=rec.text, bounding_box=detection.bounding_box))
+    def run(self, image, *, settings=None):
+        settings = settings or self.settings
+        original, owned = input_to_pil_image(image)
+        if original is None:
+            raise ValueError('Invalid image provided')
+        try:
+            content, offset = original, (0, 0)
+            if settings.trim_margins:
+                from .trim import trim_bbox
+                bounds = trim_bbox(original, settings.trim_threshold)
+                if bounds:
+                    content, offset = original.crop(bounds), bounds[:2]
+            if self.unified is not None:
+                result = deepcopy(self.unified.read_full_image(content))
+                if offset != (0, 0) or content.size != original.size:
+                    self._restore_unified(result, content.size, original.size, offset)
+                return process_result(result, settings)
+            layout = []
+            page_mask = None
+            if self.detector is None:
+                detections = [DetectionData(BoundingBox(.5, .5, 1, 1), metadata={'granularity': 'region'})]
+            else:
+                line_result = self._detect(self.detector, content)
+                page_mask = line_result.mask
+                layout.extend(self._layout(line_result, self.detector.name, 'detector', content.size, original.size, offset))
+                detections = [d for d in line_result.detections if self._is_text(self.detector, d)]
+                for detection in detections:
+                    detection.metadata.setdefault('granularity', getattr(self.detector, 'detection_granularity', 'line'))
+                if self.region_detector is not None:
+                    region_result = self._detect(self.region_detector, content)
+                    layout.extend(self._layout(region_result, self.region_detector.name, 'region', content.size, original.size, offset))
+                    regions = [d for d in region_result.detections if self._is_text(self.region_detector, d)]
+                    detections = self._assign(regions, detections, content.size, settings)
+            detections.sort(key=lambda d: (d.reading_order if d.reading_order is not None else math.inf,
+                                            d.bounding_box.top, -d.bounding_box.left))
+            detections, crops, matrices = self._crop(content, detections, settings, page_mask)
+            recognitions = []
+            if crops:
+                method = self.recognizer.recognize_texts
+                signature = inspect.signature(method)
+                extra = {'detections': detections} if 'detections' in signature.parameters else {}
+                texts = method(content, crops, **extra)
+                recognitions = texts if isinstance(texts, list) else texts.results
+                if len(recognitions) != len(detections):
+                    raise ValueError(f'{self.recognizer.name} returned {len(recognitions)} results for {len(detections)} crops')
+            result = OcrResult(ImageProperties(*original.size), deepcopy(self.capabilities), layout_regions=layout)
+            groups = {}
+            for index, (detection, recognized, matrix) in enumerate(zip(detections, recognitions, matrices)):
+                meta = dict(detection.metadata)
+                if recognized.metadata is not None:
+                    meta['recognition'] = [deepcopy(recognized.metadata)]
+                granularity = meta.get('granularity', 'line')
+                group = detection.group_id if detection.group_id is not None else index
+                line_key = (group, meta.get('subgroup'), detection.line_id if detection.line_id is not None else index)
+                box = restore_box(detection.bounding_box, content.size, original.size, offset)
+                polygon = ([[float(x + offset[0]), float(y + offset[1])] for x, y in detection.polygon]
+                           if detection.polygon else None)
+                direction = recognized.is_vertical if recognized.is_vertical is not None else detection.is_vertical
+                # Inference from a real line shape is allowed, never from a multi-line region's aspect.
+                if direction is None and granularity == 'line':
+                    x1, y1, x2, y2 = pixel_rect(detection, content.size)
+                    direction = True if y2-y1 > 1.5*(x2-x1) else False if x2-x1 > 1.5*(y2-y1) else None
+                    if direction is not None:
+                        meta['orientation_source'] = 'line geometry'
+                translated = np.array([[1, 0, offset[0]], [0, 1, offset[1]], [0, 0, 1]]) @ matrix
+                symbols = [replace(s, bounding_box=map_local_box(s.bounding_box, translated, original.size))
+                           for s in (recognized.symbols or [])]
+                words = [replace(w, bounding_box=map_local_box(w.bounding_box, translated, original.size),
+                                 symbols=[replace(s, bounding_box=map_local_box(s.bounding_box, translated, original.size))
+                                          for s in (w.symbols or [])] or None)
+                         for w in (recognized.words or [])]
+                if not words:
+                    words = [Word(recognized.text, box, symbols=symbols or None, confidence=recognized.confidence)]
+                ids = [meta['layout_id']] if meta.get('layout_id') else []
+                if line_key in groups:
+                    line = groups[line_key]
+                    line.text += recognized.text
+                    line.raw_text += recognized.text
+                    line.words.extend(words)
+                    line.region_ids.extend(ids)
+                    line.metadata.setdefault('recognition', []).extend(meta.get('recognition', []))
+                    line.confidence = None  # Retain individual chunk scores on their words.
+                    line.bounding_box = merge_bounding_boxes(line.words)
+                else:
+                    groups[line_key] = Line(box, words, recognized.text,
+                        'TOP_TO_BOTTOM' if direction is True else 'LEFT_TO_RIGHT' if direction is False else None,
+                        raw_text=recognized.text, confidence=recognized.confidence, polygon=polygon,
+                        granularity=granularity, region_ids=ids, metadata=meta)
+                for region in layout:
+                    if region.id in ids:
+                        region.metadata['raw_text'] = recognized.text
+                        if meta.get('parent_region_id'):
+                            region.parent_ids.append(meta['parent_region_id'])
+                        if meta.get('unassigned'):
+                            region.metadata['unassigned'] = True
+            paragraphs = {}
+            for (group, _, _), line in groups.items():
+                paragraphs.setdefault(group, []).append(line)
+            for lines in paragraphs.values():
+                region_ids = list(dict.fromkeys(identifier for line in lines for identifier in line.region_ids))
+                result.paragraphs.append(Paragraph(merge_bounding_boxes(lines), lines,
+                    detection_metadata={'fallback': any(line.metadata.get('fallback') for line in lines)},
+                    region_ids=region_ids))
+            if self.detector is None:
+                result.whole_image_texts = [r.text for r in recognitions]
+            self._link_layout(layout)
+            return process_result(result, settings)
+        finally:
+            if owned:
+                original.close()
 
-            text = ''.join(line_text_parts)
-            line_bbox = merge_bounding_boxes([e[1] for e in entries])
-            line = Line(
-                bounding_box=line_bbox,
-                words=words if words else [],
-                text=text or None,
-                writing_direction=writing_direction,
-            )
-            para_groups.setdefault(paragraph_key[key], []).append(line)
+    @staticmethod
+    def _link_layout(regions):
+        for child in regions:
+            if child.kind not in ('text', 'balloon'):
+                continue
+            box = child.bounding_box
+            rect = box.left, box.top, box.right, box.bottom
+            for kind in ('balloon', 'panel'):
+                if child.kind == kind:
+                    continue
+                candidates = []
+                for parent in regions:
+                    b = parent.bounding_box
+                    other = b.left, b.top, b.right, b.bottom
+                    if parent.kind == kind and area(intersection(rect, other)) >= 0.9 * area(rect):
+                        candidates.append((area(other), parent.id))
+                if candidates:
+                    child.parent_ids.append(min(candidates)[1])
+                    child.metadata['parent_relationship_source'] = 'inferred containment'
+            child.parent_ids = list(dict.fromkeys(child.parent_ids))
 
-        region_metadata = getattr(self, 'region_metadata', {})
-        fallback_groups = getattr(self, '_fallback_groups', set())
-        for group, lines in para_groups.items():
-            paragraph = Paragraph(bounding_box=merge_bounding_boxes(lines), lines=lines)
-            if group in region_metadata:
-                paragraph.detection_metadata = dict(region_metadata[group])
-            if group in fallback_groups:
-                if paragraph.detection_metadata is None:
-                    paragraph.detection_metadata = {}
-                paragraph.detection_metadata['fallback'] = True
-            paragraphs.append(paragraph)
+    @staticmethod
+    def _restore_unified(result, content_size, original_size, offset):
+        for p in result.paragraphs:
+            elements = [p] + p.lines + [w for line in p.lines for w in line.words]
+            elements += [s for line in p.lines for word in line.words for s in (word.symbols or [])]
+            for element in elements:
+                element.bounding_box = restore_box(element.bounding_box, content_size, original_size, offset)
+                if getattr(element, 'polygon', None):
+                    element.polygon = [[x + offset[0], y + offset[1]] for x, y in element.polygon]
+        for region in result.layout_regions:
+            region.bounding_box = restore_box(region.bounding_box, content_size, original_size, offset)
+            if region.polygon:
+                region.polygon = [[x + offset[0], y + offset[1]] for x, y in region.polygon]
+            if region.mask:
+                origin = region.mask.get('origin', [0, 0])
+                region.mask['origin'] = [origin[0] + offset[0], origin[1] + offset[1]]
+        result.image_properties = ImageProperties(*original_size)
 
-        return OcrResult(
-            image_properties=detection_result.image_properties,
-            engine_capabilities=self.capabilities,
-            paragraphs=paragraphs,
-        )
 
-
-def build_pipeline(detector_name: Optional[str], recognizer_name: Optional[str], unified_name: Optional[str],
-                   config_getter=None, language: str = 'ja', log_loading: bool = True,
-                   global_settings: Optional[dict] = None, pipeline_settings: Optional[dict] = None,
-                   pipeline_name: str = '', region_detector_name: Optional[str] = None) -> Optional[OcrPipeline]:
-    """
-    Build an OcrPipeline from engine names using the auto-registry.
-
-    `config_getter(section)` returns the config dict for an engine section.
-    Engines whose __init__ accepts a `language` parameter receive it.
-    Settings resolve through the layered merge (docs/specs/settings-layering.md):
-    global <- model SETTING_OVERRIDES <- pipeline section.
-    """
+def build_pipeline(detector_name, recognizer_name, unified_name, config_getter=None, language=None,
+                   log_loading=True, global_settings=None, pipeline_settings=None, pipeline_name='',
+                   region_detector_name=None, model_parameters=None):
     from ..engines.registry import get_engine_class
 
-    def instantiate(engine_class, section):
-        config = config_getter(section) if config_getter else {}
-        config = dict(config or {})
-        signature = inspect.signature(engine_class.__init__)
-        if 'language' in signature.parameters:
-            return engine_class(config, language=language)
-        return engine_class(config)
-
-    unified = None
-    detector = None
-    recognizer = None
-    region_detector = None
-    model_layers = []
-
-    def register_layer(engine_class, config):
-        layer = model_settings_layer(engine_class, config)
-        if layer:
-            model_layers.append(layer)
-
-    if unified_name:
-        cls = get_engine_class(unified_name, 'unified')
+    classes, configurations = {}, {}
+    for role, kind, name in (('region_detector', 'detector', region_detector_name),
+                             ('detector', 'detector', detector_name),
+                             ('recognizer', 'recognizer', recognizer_name),
+                             ('unified', 'unified', unified_name)):
+        if not name:
+            continue
+        cls = get_engine_class(name, kind)
         if cls is None:
-            logger.error(f'Unknown unified engine: {unified_name}')
-            return None
+            raise ValueError(f'Unknown or removed {kind}: {name}')
+        classes[role] = cls
+        cfg = dict(config_getter(cls.config_entry or cls.name) if config_getter else {})
+        cfg.update((model_parameters or {}).get(role, {}))
+        configurations[role] = cfg
+    overrides = dict(pipeline_settings or {})
+    if language is not None:
+        overrides['language'] = language
+    recommendations = recommended_processing(**classes, language=overrides.get('language'))
+    settings = merge_settings(recommendations=recommendations, pipeline_layer=overrides)
+    reader = classes.get('recognizer') or classes.get('unified')
+    languages = getattr(reader, 'languages', [])
+    if languages and '*' not in languages and settings.language.split('-')[0] not in languages:
+        raise ValueError(f'{reader.readable_name} supports {", ".join(languages)}, not {settings.language}')
+    instances = {}
+    for role, cls in classes.items():
         if log_loading:
-            logger.info(f'Loading unified engine {unified_name}')
-        unified = instantiate(cls, cls.config_entry or cls.name)
-        register_layer(cls, config_getter(cls.config_entry or cls.name) if config_getter else {})
-    else:
-        if region_detector_name:
-            cls = get_engine_class(region_detector_name, 'detector')
-            if cls is None:
-                logger.error(f'Unknown region detector: {region_detector_name}')
-                return None
-            if log_loading:
-                logger.info(f'Loading region detector {region_detector_name}')
-            region_detector = instantiate(cls, cls.config_entry or cls.name)
-            register_layer(cls, config_getter(cls.config_entry or cls.name) if config_getter else {})
-        if detector_name:
-            cls = get_engine_class(detector_name, 'detector')
-            if cls is None:
-                logger.error(f'Unknown detector: {detector_name}')
-                return None
-            if log_loading:
-                logger.info(f'Loading detector {detector_name}')
-            detector = instantiate(cls, cls.config_entry or cls.name)
-            register_layer(cls, config_getter(cls.config_entry or cls.name) if config_getter else {})
-        if recognizer_name:
-            cls = get_engine_class(recognizer_name, 'recognizer')
-            if cls is None:
-                logger.error(f'Unknown recognizer: {recognizer_name}')
-                return None
-            if log_loading:
-                logger.info(f'Loading recognizer {recognizer_name}')
-            recognizer = instantiate(cls, cls.config_entry or cls.name)
-            register_layer(cls, config_getter(cls.config_entry or cls.name) if config_getter else {})
-
-    settings = merge_settings(
-        {**({'language': language} if language else {}), **(global_settings or {})},
-        model_layers=model_layers,
-        pipeline_layer=pipeline_settings,
-        pipeline_name=pipeline_name,
-    )
-    pipeline = OcrPipeline(detector=detector, recognizer=recognizer, unified=unified,
-                           language=settings.language, name_override=pipeline_name or None,
-                           settings=settings, model_layers=model_layers, region_detector=region_detector)
+            logger.info(f'Loading {role.replace("_", " ")} {cls.name}')
+        kwargs = {'language': settings.language} if 'language' in inspect.signature(cls.__init__).parameters else {}
+        instances[role] = cls(configurations[role], **kwargs)
+    pipeline = OcrPipeline(**instances, name_override=pipeline_name or None, settings=settings)
     if log_loading:
-        logger.info(f'Pipeline ready: {pipeline.name} ({pipeline.readable_name}) | {pipeline.capabilities.readable()} | languages: {settings.language}')
+        logger.info(f'Pipeline {pipeline.name}: {pipeline.capabilities.readable()}')
     return pipeline

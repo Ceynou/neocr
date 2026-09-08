@@ -39,7 +39,7 @@ class OneOCREngine(BaseUnifiedEngine):
     config_entry = 'oneocr'
     local = True
     platforms = []
-    languages = ['ja', 'en']
+    languages = ['*']  # Native/remote engine model languages; no verified fixed ja/en restriction.
     threading_support = True
     capabilities = EngineCapabilities(
         symbols=False,

@@ -52,6 +52,7 @@ class RapidOCREngine(BaseUnifiedEngine):
         Param('high_accuracy_recognition', bool, default=True, help='Use the high-accuracy (server) recognition model'),
         Param('det_thresh', float, default=0.5, min=0.0, max=1.0, help='Detection score threshold'),
         Param('device', str, default='cpu', help='cpu/cuda'),
+        Param('model_path', str, default=None, help='Local RapidOCR model-cache directory. With downloads disabled, all selected models must already exist here or in the library cache.'),
     ]
 
     def __init__(self, config: Optional[dict] = None, language: str = 'ja'):
@@ -68,7 +69,7 @@ class RapidOCREngine(BaseUnifiedEngine):
 
         logger.info('Loading RapidOCR model')
         lang_rec = self.language_to_model_language(language)
-        self.model = ROCR(params={
+        runtime_params = {
             'Det.engine_type': EngineType.ONNXRUNTIME,
             'Det.lang_type': LangDet.CH,
             'Det.model_type': ModelType.SERVER if params['high_accuracy_detection'] else ModelType.MOBILE,
@@ -78,9 +79,36 @@ class RapidOCREngine(BaseUnifiedEngine):
             'Rec.lang_type': lang_rec,
             'Rec.model_type': ModelType.SERVER if params['high_accuracy_recognition'] else ModelType.MOBILE,
             'Rec.ocr_version': OCRVersion.PPOCRV5,
+            'Cls.engine_type': EngineType.ONNXRUNTIME,
             'EngineConfig.onnxruntime.use_cuda': params['device'] == 'cuda',
             'Global.log_level': 'error'
-        })
+        }
+        if params['model_path']:
+            runtime_params['Global.model_root_dir'] = params['model_path']
+        from ..models import downloads_disabled
+        if downloads_disabled(params):
+            from pathlib import Path
+            from rapidocr.main import DEFAULT_CFG_PATH
+            from rapidocr.utils.parse_parameters import ParseParams
+            from rapidocr.inference_engine.base import FileInfo, InferSession
+            from ..backends import onnx_session
+
+            cfg = ParseParams.update_batch(ParseParams.load(DEFAULT_CFG_PATH), runtime_params)
+            root = Path(cfg.Global.model_root_dir or Path(DEFAULT_CFG_PATH).parent / 'models').expanduser()
+            for role in ('Det', 'Cls', 'Rec'):
+                stage = cfg[role]
+                info = InferSession.get_model_url(FileInfo(stage.engine_type, stage.ocr_version,
+                    stage.task_type, stage.lang_type, stage.model_type))
+                path = root / Path(info['model_dir']).name
+                if not path.is_file():
+                    raise FileNotFoundError(f'RapidOCR model is not cached: {path}; downloads are disabled')
+                runtime_params[f'{role}.model_path'] = str(path)
+            # A recognizer without embedded characters triggers another library download.
+            probe = onnx_session(runtime_params['Rec.model_path'], params, intra_threads=1)
+            if not probe.get_modelmeta().custom_metadata_map.get('character'):
+                raise ValueError('Offline RapidOCR requires an ONNX recognizer with an embedded character dictionary')
+            del probe
+        self.model = ROCR(params=runtime_params)
         self.available = True
         self.log_capabilities()
         logger.info('RapidOCR ready')

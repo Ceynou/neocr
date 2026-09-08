@@ -50,31 +50,40 @@ class Param:
         try:
             if self.type is bool:
                 if isinstance(value, str):
-                    return value.strip().lower() in ('true', '1', 'yes', 'on')
-                return bool(value)
+                    choices = {'true': True, '1': True, 'yes': True, 'on': True,
+                               'false': False, '0': False, 'no': False, 'off': False}
+                    return choices[value.strip().lower()]
+                if isinstance(value, (bool, int)) and value in (0, 1):
+                    return bool(value)
+                raise ValueError('Expected a boolean')
             if self.type is int:
+                if isinstance(value, bool) or isinstance(value, float) and not value.is_integer():
+                    raise ValueError('Expected an integer')
                 return int(value)
             if self.type is float:
+                if isinstance(value, bool):
+                    raise ValueError('Expected a number')
                 return float(value)
+            if not isinstance(value, (str, int, float)) or isinstance(value, bool):
+                raise ValueError('Expected text')
             return str(value)
-        except (TypeError, ValueError):
-            logger.warning(f'Invalid value {value!r} for parameter {self.name}, using default {self.default!r}')
-            return self.default
+        except (TypeError, ValueError, KeyError, OverflowError) as error:
+            raise ValueError(f'Invalid value {value!r} for {self.name} ({self.type.__name__})') from error
 
     def clamp(self, value):
+        from math import isfinite
+        if isinstance(value, (float, int)) and not isfinite(value):
+            raise ValueError(f'{self.name} must be finite')
         if self.min is not None and value is not None and value < self.min:
-            logger.warning(f'Parameter {self.name}={value} below minimum {self.min}, clamping')
-            value = self.min
+            raise ValueError(f'{self.name} must be at least {self.min}')
         if self.max is not None and value is not None and value > self.max:
-            logger.warning(f'Parameter {self.name}={value} above maximum {self.max}, clamping')
-            value = self.max
+            raise ValueError(f'{self.name} must be at most {self.max}')
         return value
 
     def validate(self, value):
         value = self.coerce(value)
         if self.choices is not None and value is not None and value not in self.choices.values:
-            logger.warning(f'Invalid choice {value!r} for parameter {self.name}, using default {self.default!r}')
-            return self.default
+            raise ValueError(f'{self.name} must be one of {self.choices.values}, not {value!r}')
         return self.clamp(value)
 
     def describe(self) -> str:
@@ -96,25 +105,34 @@ def params_schema(engine_class) -> List[Param]:
     return list(schema)
 
 
+def parameter_defaults(engine_class, selection=None):
+    defaults = {param.name: param.default for param in params_schema(engine_class)}
+    hook = getattr(engine_class, 'parameter_defaults', None)
+    if callable(hook):
+        defaults.update(hook({**defaults, **(selection or {})}))
+    return defaults
+
+
 def resolve_params(engine_class, config: Optional[dict] = None) -> dict:
     """
     Validate a config dict against an engine's PARAMS schema
-    (docs/specs/model-parameters.md §1): unknown keys warn, types coerce,
-    ranges clamp, choices validate. Returns name -> effective value.
-    Keys listed in the engine's SETTING_OVERRIDES are settings, not
-    parameters: they are tolerated here and consumed by the settings
-    layering instead (docs/specs/settings-layering.md).
+    Unknown shared keys warn; invalid types, ranges and choices raise.
+    Optional processing is resolved separately by the pipeline.
     """
     config = dict(config or {})
     schema = params_schema(engine_class)
+    defaults = parameter_defaults(engine_class, config)
     result = {}
     for param in schema:
-        result[param.name] = param.validate(config.get(param.name, param.default))
+        result[param.name] = param.validate(config.get(param.name, defaults.get(param.name, param.default)))
     override_keys = set(getattr(engine_class, 'SETTING_OVERRIDES', None) or [])
     for key in config:
-        if key in result or key in override_keys:
+        if key in result or key in override_keys or key in ('repo_id', 'url', 'revision', 'filename', 'model_path', 'offline'):
             continue
         logger.warning(f'Unknown parameter "{key}" for {getattr(engine_class, "name", engine_class)} (known: {", ".join(result.keys())})')
+    for key in ('repo_id', 'url', 'revision', 'filename', 'model_path', 'offline'):
+        if key in config:
+            result[key] = Param(key, bool if key == 'offline' else str).validate(config[key])
     return result
 
 # Method names used for duck-typing contracts

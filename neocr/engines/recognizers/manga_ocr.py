@@ -15,7 +15,7 @@ from typing import List, Optional
 from loguru import logger
 from PIL import Image
 
-from ...engines.models import ModelFamily, ModelSpec, device_preference
+from ...engines.models import ModelFamily, ModelSpec, device_preference, resolve_repository
 from ...pipeline.base import BaseRecognizer, Param, resolve_params
 from ...pipeline.data_types import DetectionData, EngineCapabilities, OcrTextResult, RecognitionData
 
@@ -43,6 +43,8 @@ class MangaOcrRecognizer(BaseRecognizer):
     requirements = ['torch', 'transformers', 'fugashi', 'unidic-lite']
     model_url = 'https://huggingface.co/kha-white/manga-ocr-base'
     SETTING_OVERRIDES = ['language']
+    RECOMMENDED_PROCESSING = {'normalization_cjk_spaces': True, 'normalization_strip_control': True,
+                              'crop_padding_mode': 'none'}
     capabilities = EngineCapabilities(
         symbols=False,
         symbol_bounding_boxes=False,
@@ -68,19 +70,19 @@ class MangaOcrRecognizer(BaseRecognizer):
         try:
             with self._silence():
                 import torch
-                from transformers import AutoTokenizer, ViTImageProcessor, VisionEncoderDecoderModel
+                from transformers import BertJapaneseTokenizer, ViTImageProcessor, VisionEncoderDecoderModel
         except ImportError:
             logger.warning('torch/transformers not available, Manga OCR will not work!')
             return
 
-        repo_id = params['repo_id'] or MANGA_OCR_FAMILY.default().repo_id
+        repo_id = resolve_repository(MANGA_OCR_FAMILY.default().repo_id, params)
 
         self.device = device_preference({'force_cpu': params['force_cpu'], 'device': params['device']})
         logger.info(f'Loading Manga OCR model, using device {self.device}')
         try:
-            self.processor = ViTImageProcessor.from_pretrained(repo_id)
-            self.tokenizer = AutoTokenizer.from_pretrained(repo_id)
-            self.model = VisionEncoderDecoderModel.from_pretrained(repo_id)
+            self.processor = ViTImageProcessor.from_pretrained(repo_id, local_files_only=True)
+            self.tokenizer = BertJapaneseTokenizer.from_pretrained(repo_id, local_files_only=True)
+            self.model = VisionEncoderDecoderModel.from_pretrained(repo_id, local_files_only=True)
         except Exception as e:
             logger.warning(f'Could not load Manga OCR model: {e}')
             return
@@ -113,11 +115,7 @@ class MangaOcrRecognizer(BaseRecognizer):
         results = []
         for i, crop in enumerate(crops):
             detection = detections[i] if detections and i < len(detections) else None
-            try:
-                text = self._read_crop(crop)
-            except Exception as e:
-                logger.warning(f'Manga OCR failed on crop {i}: {e}')
-                text = ''
+            text = self._read_crop(crop)
             results.append(RecognitionData(
                 text=text,
                 is_vertical=(detection.is_vertical if detection is not None and detection.is_vertical is not None else None),

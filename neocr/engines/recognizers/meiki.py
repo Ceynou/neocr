@@ -323,12 +323,14 @@ class MeikiRecognizer(BaseRecognizer):
                 width=float(max(0.0, c['x2'] - c['x1'])),
                 height=float(max(0.0, c['y2'] - c['y1'])),
             )
-            symbols.append(Symbol(text=c['char'], bounding_box=box))
+            symbols.append(Symbol(text=c['char'], bounding_box=box, confidence=float(c['conf'])))
 
         return RecognitionData(
             text=text,
             symbols=symbols,
             is_vertical=is_vertical,
+            confidence=float(np.mean([c['conf'] for c in accepted])) if accepted else None,
+            metadata={'confidence_source': 'adjusted character detection scores'},
         )
 
     def _fix_swapped_pairs(self, text: str) -> str:

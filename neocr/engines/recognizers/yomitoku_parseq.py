@@ -19,7 +19,7 @@ import numpy as np
 from loguru import logger
 from PIL import Image
 
-from ...engines.models import ModelFamily, ModelSpec, device_preference
+from ...engines.models import ModelFamily, ModelSpec, device_preference, resolve_asset
 from ...pipeline.base import BaseRecognizer, Choice, Param, resolve_params
 from ...pipeline.data_types import DetectionData, EngineCapabilities, OcrTextResult, RecognitionData
 from ...pipeline.utils import input_to_pil_image
@@ -102,11 +102,10 @@ class YomitokuParseqRecognizer(BaseRecognizer):
             logger.warning('omegaconf not available, YomiToku PARSeq will not work!')
             return
         try:
-            from huggingface_hub import hf_hub_download
             from safetensors.torch import load_file
-            weights_path = hf_hub_download(repo_id, 'model.safetensors')
+            weights_path = resolve_asset(repo_id, 'model.safetensors', params, self.name)
             self.model = PARSeq(cfg)
-            self.model.load_state_dict(load_file(weights_path))
+            self.model.load_state_dict(load_file(str(weights_path)), strict=True)
         except Exception as e:
             logger.warning(f'Could not load YomiToku PARSeq model: {e}')
             return

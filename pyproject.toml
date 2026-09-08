@@ -50,6 +50,7 @@ dependencies = [
     "obsws-python>=1.8.0",
     "psutil",
     "curl_cffi",
+    "huggingface-hub>=0.26",
     "pywin32;platform_system=='Windows'",
     "pyobjc;platform_system=='Darwin'",
     "pyperclip;platform_system=='Linux'",
@@ -66,16 +67,16 @@ faster-png = [
 # In-housed engines (previously external dependencies)
 manga-ocr = [
     "torch",
-    "transformers>=4.46,<5",
+    "transformers>=4.57,<6",
     "jaconv",
     "fugashi",
     "unidic-lite"
 ]
 
-manga-ocr-tflite = [
-    "tflite-runtime; platform_system != 'Windows'",
-    "tensorflow; platform_system == 'Windows'"
-]
+manga-ocr-mobile = ["ai-edge-litert", "tokenizers"]
+ppocr-v6 = ["onnxruntime", "opencv-python-headless", "pyclipper"]
+paddleocr-vl-manga = ["torch", "transformers>=5.16,<6", "peft>=0.20", "safetensors"]
+hayai-onnx = ["onnxruntime", "tokenizers"]
 
 ctd = [
     "torch",
@@ -101,12 +102,12 @@ ndl = [
 # New engine families
 hayai = [
     "torch",
-    "transformers>=4.46,<5"
+    "transformers>=4.57,<6"
 ]
 
 baberu = [
     "torch",
-    "transformers>=4.46,<5",
+    "transformers>=4.57,<6",
     "safetensors"
 ]
 
@@ -121,7 +122,7 @@ yomitoku = [
 ]
 
 detect-ultralytics = [
-    "ultralytics"
+    "ultralytics>=8.4.43"
 ]
 
 koharu = [
@@ -163,6 +164,7 @@ azure = [
 ]
 
 [dependency-groups]
+test = ["pytest>=8"]
 binary = [
     "pyinstaller",
     "pip_system_certs",
@@ -177,6 +179,7 @@ Sponsor = "https://github.com/sponsors/AuroraWright"
 [project.scripts]
 neocr = "neocr.__main__:main"
 neocr_config = "neocr.config_editor:main"
+neocr_benchmark = "neocr.benchmark:main"
 
 [tool.setuptools]
 include-package-data = true

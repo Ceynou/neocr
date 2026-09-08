@@ -215,6 +215,8 @@ def merge_bounding_boxes(ocr_element_list, rotated=False) -> BoundingBox:
         return np.array(lower[:-1] + upper[:-1])
 
     all_corners = _get_all_corners(ocr_element_list)
+    if not len(all_corners):
+        return BoundingBox(.5, .5, 0, 0)
 
     # Axis-aligned case
     if not rotated:

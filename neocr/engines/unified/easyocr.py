@@ -42,14 +42,14 @@ class EasyOCREngine(BaseUnifiedEngine):
         masks=False,
         classes=False,
         detection_confidence=False,
-        recognition_confidence=False,
+        recognition_confidence=True,
+        polygons=True,
     )
     requirements = ['easyocr']
     model_url = None
     SETTING_OVERRIDES = ['language']
     PARAMS = [
         Param('gpu', bool, default=True, help='Use GPU acceleration'),
-        Param('detail', int, default=1, min=0, max=1, help='Output detail level (0=text only)'),
     ]
 
     def __init__(self, config: Optional[dict] = None, language: str = 'ja'):
@@ -63,7 +63,9 @@ class EasyOCREngine(BaseUnifiedEngine):
 
         logger.info('Loading EasyOCR model')
         logging.getLogger('easyocr.easyocr').setLevel(logging.ERROR)
-        self.model = easyocr.Reader([language, 'en'], gpu=params['gpu'], verbose=False)
+        from ..models import downloads_disabled
+        self.model = easyocr.Reader(list(dict.fromkeys([language, 'en'])), gpu=params['gpu'],
+                                    verbose=False, download_enabled=not downloads_disabled(params))
         self.available = True
         self.log_capabilities()
         logger.info('EasyOCR ready')
@@ -80,8 +82,10 @@ class EasyOCREngine(BaseUnifiedEngine):
             text = detection[1]
 
             bbox = self._convert_bbox(quad_coords, img_width, img_height)
-            word = Word(text=text, bounding_box=bbox)
-            line = Line(bounding_box=bbox, words=[word], text=text)
+            confidence = float(detection[2])
+            word = Word(text=text, bounding_box=bbox, confidence=confidence)
+            line = Line(bounding_box=bbox, words=[word], text=text, confidence=confidence,
+                        polygon=[[float(x), float(y)] for x, y in quad_coords])
             lines.append(line)
 
         if lines:

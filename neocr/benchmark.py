@@ -1,427 +1,250 @@
-"""
-Benchmark OCR pipeline configurations against ground truth annotations.
+"""Offline OCR evaluation and overlay inspection.
 
-Ground truth format (mokuro JSON): one .json per image with `blocks`,
-each block holding `lines` (text) and `lines_coords` (quads, pixel coords,
-ordered clockwise starting top-left).
-
-Usage:
-    python -m neocr.benchmark --detector ctd --recognizer manga_ocr [paths...]
-    python -m neocr.benchmark --engine ndlocrlite [paths...]
-
-Defaults to the test_ocr directory shipped next to the repository root.
-Scoring: per-image line-level character error rate (CER, after light
-normalization) via greedy matching of predicted to ground truth lines, and
-box IoU for matched lines. This is informative, not a gate: any pipeline
-that produces output passes.
+Only image-adjacent .json annotations are ground truth. A .mokuro file is
+never used as a reference. Text matching is geometry-only and extra output
+counts as insertions; region reads are not advertised as native line reads.
 """
 
 import argparse
 import json
 import re
-import sys
 import time
+import unicodedata
+from dataclasses import asdict
 from pathlib import Path
-from typing import List, Optional
 
-from loguru import logger
+import numpy as np
+from PIL import Image, ImageDraw
 
-from .pipeline.pipeline import build_pipeline
-from .pipeline.data_types import OcrResult
-
-
-def normalize_text(text: str) -> str:
-    import re
-    text = text.replace('…', '...')
-    text = re.sub('[・.]{2,}', lambda x: (x.end() - x.start()) * '.', text)
-    try:
-        import jaconv
-        text = jaconv.h2z(text, ascii=True, digit=True)
-    except ImportError:
-        pass
-    text = re.sub(r'\s+', '', text)
-    return text
+from .pipeline.geometry import overlap
 
 
-def levenshtein(a: str, b: str) -> int:
+def normalize_text(text):
+    """An explicit, shared comparison policy; raw/page scores are also reported."""
+    return re.sub(r'\s+', '', unicodedata.normalize('NFKC', text))
+
+
+def levenshtein(a, b):
     if len(a) < len(b):
         a, b = b, a
     previous = list(range(len(b) + 1))
-    for i, ca in enumerate(a, 1):
+    for i, char in enumerate(a, 1):
         current = [i]
-        for j, cb in enumerate(b, 1):
-            current.append(min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + (ca != cb)))
+        for j, other in enumerate(b, 1):
+            current.append(min(previous[j] + 1, current[j-1] + 1, previous[j-1] + (char != other)))
         previous = current
     return previous[-1]
 
 
-def flatten_result(result: OcrResult):
-    """[(normalized_text, raw_text, bounding_box, is_fallback)] and fallback count."""
-    lines = []
-    fallback_count = 0
-    if result.whole_image_texts:
-        for text in result.whole_image_texts:
-            if text.strip():
-                lines.append((normalize_text(text), text, None, False))
-        return lines, 0
-    for p in result.paragraphs:
-        is_fallback = bool((p.detection_metadata or {}).get('fallback'))
-        for l in p.lines:
-            text = l.text or ''.join(w.text for w in l.words)
-            if text.strip():
-                if is_fallback:
-                    fallback_count += 1
-                lines.append((normalize_text(text), text, l.bounding_box, is_fallback))
-    return lines, fallback_count
+def _assignment(cost):
+    """Minimum-cost square assignment (Hungarian algorithm, deterministic ties)."""
+    size = len(cost)
+    u, v, p, way = [0.]*(size+1), [0.]*(size+1), [0]*(size+1), [0]*(size+1)
+    for row in range(1, size+1):
+        p[0], column = row, 0
+        minimum, used = [float('inf')]*(size+1), [False]*(size+1)
+        while True:
+            used[column] = True
+            active, delta, next_column = p[column], float('inf'), 0
+            for candidate in range(1, size+1):
+                if not used[candidate]:
+                    value = cost[active-1][candidate-1] - u[active] - v[candidate]
+                    if value < minimum[candidate]:
+                        minimum[candidate], way[candidate] = value, column
+                    if minimum[candidate] < delta:
+                        delta, next_column = minimum[candidate], candidate
+            for candidate in range(size+1):
+                if used[candidate]:
+                    u[p[candidate]] += delta
+                    v[candidate] -= delta
+                else:
+                    minimum[candidate] -= delta
+            column = next_column
+            if p[column] == 0:
+                break
+        while column:
+            previous = way[column]
+            p[column] = p[previous]
+            column = previous
+    return [(p[column]-1, column-1) for column in range(1, size+1)]
 
 
-def load_ground_truth(path: Path):
-    try:
-        data = json.loads(path.read_text(encoding='utf-8'))
-    except json.JSONDecodeError as e:
-        # tolerate hand-edited ground truth (e.g. a missing comma between blocks)
-        text = path.read_text(encoding='utf-8')
-        text = re.sub(r'\}\s*\{', '},\n{', text)
-        try:
-            data = json.loads(text)
-        except json.JSONDecodeError:
-            logger.warning(f'{path.name}: malformed ground truth JSON ({e}); skipping file')
-            return None, None, None
-    gt_lines = []
-    for block in data.get('blocks', []):
-        for text, quad in zip(block.get('lines', []), block.get('lines_coords', [])):
-            gt_lines.append({
-                'text': normalize_text(text),
-                'raw': text,
-                'quad': quad,
-                'vertical': block.get('vertical', False),
-            })
-    return data.get('img_width'), data.get('img_height'), gt_lines
+def score_units(predicted, reference, threshold=.3):
+    """Units are (pixel xyxy, text). Misses and extra text are both penalized."""
+    size = max(len(predicted), len(reference))
+    scores = np.zeros((size, size))
+    for i, (box, _) in enumerate(predicted):
+        for j, (other, _) in enumerate(reference):
+            value = overlap(box, other)
+            if value >= threshold:
+                scores[i, j] = value
+    matches = [(i, j) for i, j in _assignment((1-scores).tolist())
+               if i < len(predicted) and j < len(reference) and scores[i, j] >= threshold] if size else []
+    used_p, used_r = {i for i, _ in matches}, {j for _, j in matches}
+    missing = sum(len(normalize_text(text)) for j, (_, text) in enumerate(reference) if j not in used_r)
+    extra = sum(len(normalize_text(text)) for i, (_, text) in enumerate(predicted) if i not in used_p)
+    errors = missing + extra + sum(levenshtein(normalize_text(predicted[i][1]), normalize_text(reference[j][1])) for i, j in matches)
+    total = sum(len(normalize_text(text)) for _, text in reference)
+    return {'cer': errors / total if total else None, 'errors': errors, 'reference_characters': total,
+            'missing_characters': missing, 'extra_characters': extra, 'matched': len(matches),
+            'reference_count': len(reference), 'prediction_count': len(predicted),
+            'recall': len(matches)/len(reference) if reference else None,
+            'precision': len(matches)/len(predicted) if predicted else None,
+            'mean_iou': float(np.mean([scores[i, j] for i, j in matches])) if matches else None}
 
 
-def quad_iou(quad, box, img_width, img_height) -> Optional[float]:
-    if box is None or quad is None:
-        return None
-    xs = [p[0] for p in quad]
-    ys = [p[1] for p in quad]
-    gx1, gy1, gx2, gy2 = min(xs), min(ys), max(xs), max(ys)
-    px1, px2 = box.left * img_width, box.right * img_width
-    py1, py2 = box.top * img_height, box.bottom * img_height
-    ix1, iy1 = max(gx1, px1), max(gy1, py1)
-    ix2, iy2 = min(gx2, px2), min(gy2, py2)
-    if ix2 <= ix1 or iy2 <= iy1:
-        return 0.0
-    inter = (ix2 - ix1) * (iy2 - iy1)
-    union = (gx2 - gx1) * (gy2 - gy1) + (px2 - px1) * (py2 - py1) - inter
-    return inter / union if union > 0 else 0.0
+def _box(b, size):
+    w, h = size
+    return b.left*w, b.top*h, b.right*w, b.bottom*h
 
 
-def match_lines(pred_lines, gt_lines):
-    """Greedy 1:1 matching by text similarity then distance."""
-    candidates = []
-    for pi, entry in enumerate(pred_lines):
-        ptext = entry[0]
-        for gi, gt in enumerate(gt_lines):
-            if not ptext and not gt['text']:
-                continue
-            distance = levenshtein(ptext, gt['text'])
-            max_len = max(len(ptext), len(gt['text']), 1)
-            similarity = 1.0 - distance / max_len
-            if similarity > 0.3:
-                candidates.append((similarity, pi, gi))
-    candidates.sort(reverse=True)
-    used_p, used_g = set(), set()
-    matches = []
-    for similarity, pi, gi in candidates:
-        if pi in used_p or gi in used_g:
-            continue
-        used_p.add(pi)
-        used_g.add(gi)
-        matches.append((pi, gi, similarity))
-    return matches, used_p, used_g
+def evaluate_hygiene(result, img_width, img_height):
+    lines = [(line, _box(line.bounding_box, (img_width, img_height)))
+             for para in result.paragraphs for line in para.lines]
+    overlaps, duplicates = 0, 0
+    for i, (line, box) in enumerate(lines):
+        for other, other_box in lines[i+1:]:
+            if line.granularity == other.granularity and overlap(box, other_box) > .3:
+                overlaps += 1
+                if normalize_text(line.text or '') == normalize_text(other.text or '') and line.text:
+                    duplicates += 1
+    return {'text_overlap_pairs': overlaps, 'same_text_overlap_pairs': duplicates,
+            'paragraphs': len(result.paragraphs), 'lines': len(lines),
+            'fallbacks': sum(bool(line.metadata.get('fallback')) for line, _ in lines),
+            'unassigned_lines': sum(bool(line.metadata.get('unassigned')) for line, _ in lines),
+            'layout_regions': len(result.layout_regions),
+            'filtered': len(result.diagnostics)}
 
 
-def quad_box(quad):
-    xs = [p[0] for p in quad]; ys = [p[1] for p in quad]
-    return [min(xs), min(ys), max(xs), max(ys)]
+def evaluate_result(result, size, reference=None):
+    report = {'hygiene': evaluate_hygiene(result, *size), 'has_ground_truth': reference is not None}
+    if reference is None:
+        return report
+    if (reference['img_width'], reference['img_height']) != size:
+        raise ValueError('Annotation dimensions differ from the original image')
+    region_gt = [(block['box'], ''.join(block['lines'])) for block in reference['blocks']]
+    line_gt = []
+    for block in reference['blocks']:
+        if len(block['lines']) != len(block['lines_coords']):
+            raise ValueError('Ground truth has unequal text and geometry counts')
+        for quad, text in zip(block['lines_coords'], block['lines']):
+            points = np.asarray(quad)
+            line_gt.append(((*points.min(axis=0), *points.max(axis=0)), text))
+    regions = [(_box(p.bounding_box, size), ''.join(line.text or '' for line in p.lines)) for p in result.paragraphs]
+    lines = [(_box(line.bounding_box, size), line.text or '') for p in result.paragraphs for line in p.lines if line.granularity == 'line']
+    report['regions'] = score_units(regions, region_gt)
+    report['native_lines'] = score_units(lines, line_gt) if result.engine_capabilities.line_bounding_boxes else None
+    gt_text = ''.join(text for _, text in region_gt)
+    predicted_text = ''.join(text for _, text in regions)
+    report['page_cer_raw'] = levenshtein(predicted_text, gt_text) / max(1, len(gt_text))
+    report['page_cer_normalized'] = levenshtein(normalize_text(predicted_text), normalize_text(gt_text)) / max(1, len(normalize_text(gt_text)))
+    return report
 
 
-def box_iou(a, b):
-    ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
-    iy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
-    inter = ix * iy
-    union = max(1e-9, (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter)
-    return inter / union
-
-
-def match_boxes(pred_boxes, gt_boxes, thresh=0.3):
-    used, ious = set(), []
-    for g in gt_boxes:
-        best, bi = 0.0, -1
-        for i, p in enumerate(pred_boxes):
-            v = box_iou(g, p)
-            if v > best:
-                best, bi = v, i
-        if bi >= 0 and bi not in used and best > thresh:
-            used.add(bi); ious.append(best)
-    return len(ious), ious
-
-
-def evaluate_hygiene(result, img_width: int, img_height: int) -> dict:
-    """
-    Output hygiene metrics (no ground truth needed):
-    paragraph box overlaps, duplicated/near-duplicated text between
-    overlapping paragraphs, and surviving tiny annotations.
-    """
-    paragraphs = []
-    for p in result.paragraphs:
-        b = p.bounding_box
-        text = normalize_text(''.join((l.text or '') for l in p.lines))
-        paragraphs.append({
-            'box': [b.left * img_width, b.top * img_height, b.right * img_width, b.bottom * img_height],
-            'text': text,
-            'height': (b.bottom - b.top) * img_height,
-            'lines': len(p.lines),
-        })
-
-    overlap_pairs = 0
-    duplicate_pairs = 0
-    dup_examples = []
-    for i in range(len(paragraphs)):
-        for j in range(i + 1, len(paragraphs)):
-            v = box_iou(paragraphs[i]['box'], paragraphs[j]['box'])
-            if v <= 0.1:
-                continue
-            a, b = paragraphs[i]['text'], paragraphs[j]['text']
-            if not a or not b:
-                continue
-            overlap_pairs += 1
-            shorter, longer = (a, b) if len(a) <= len(b) else (b, a)
-            common = _char_overlap(shorter, longer)
-            if len(shorter) and common / len(shorter) >= 0.6:
-                duplicate_pairs += 1
-                if len(dup_examples) < 6:
-                    dup_examples.append((shorter[:20], longer[:20]))
-
-    heights = sorted(p['height'] for p in paragraphs if p['lines'])
-    median_h = heights[len(heights) // 2] if heights else 0.0
-    tiny = [p for p in paragraphs if median_h and p['height'] < 0.5 * median_h and len(p['text']) <= 8]
-    return {
-        'hygiene_overlap_pairs': overlap_pairs,
-        'hygiene_duplicate_pairs': duplicate_pairs,
-        'hygiene_dup_examples': dup_examples,
-        'hygiene_tiny': len(tiny),
-        'hygiene_tiny_texts': [p['text'] for p in tiny[:8]],
-        'paragraphs': len(paragraphs),
-    }
-
-
-def _char_overlap(a: str, b: str) -> int:
-    """Character multiset intersection size between two strings."""
-    from collections import Counter
-    ca, cb = Counter(a), Counter(b)
-    return sum((ca & cb).values())
-
-
-def evaluate_image(pipeline, image_path: Path, gt_path: Path):
-    import pillow_jxl  # noqa: F401
-    from PIL import Image
-    try:
-        import pillow_avif  # noqa: F401
-    except ImportError:
-        pass
-
-    img = Image.open(image_path).convert('RGB')
-
-    start = time.monotonic()
-    ok, result = pipeline(img)
-    elapsed = time.monotonic() - start
-    if not ok:
-        return {'error': result, 'elapsed': elapsed}
-
-    if not gt_path.exists():
-        hygiene = evaluate_hygiene(result, *img.size)
-        hygiene['elapsed'] = elapsed
-        return hygiene
-
-    img_width, img_height, gt_lines = load_ground_truth(gt_path)
-    if gt_lines is None:
-        return {'error': 'invalid ground truth', 'elapsed': 0.0}
-    gt_data_blocks = json.loads(gt_path.read_text(encoding='utf-8')).get('blocks', [])
-
-    pred_lines, fallback_count = flatten_result(result)
-    matches, used_p, used_g = match_lines(pred_lines, gt_lines)
-    direct_lines = [pl for pl in pred_lines if not pl[3]]
-
-    # paragraph/region-level correspondence vs GT blocks
-    para_boxes = []
-    for p in result.paragraphs:
-        b = p.bounding_box
-        para_boxes.append([b.left * img_width, b.top * img_height, b.right * img_width, b.bottom * img_height])
-    gt_block_boxes = [b['box'] if isinstance(b.get('box'), list) else quad_box(b['lines_coords'][0]) if b.get('lines_coords') else None for b in gt_data_blocks]
-    gt_block_boxes = [b for b in gt_block_boxes if b]
-    para_matched, para_ious = match_boxes(para_boxes, gt_block_boxes)
-
-    total_chars = sum(len(gt['text']) for gt in gt_lines) or 1
-    total_distance = 0
-    ious = []
-    direct_ious = []
-    for pi, gi, _similarity in matches:
-        ptext, _praw, box = pred_lines[pi][0], pred_lines[pi][1], pred_lines[pi][2]
-        gt = gt_lines[gi]
-        total_distance += levenshtein(ptext, gt['text'])
-        iou = quad_iou(gt['quad'], box, img_width, img_height)
-        if iou is not None:
-            ious.append(iou)
-        if not pred_lines[pi][3]:
-            direct_ious.append(iou)
-    # unmatched ground truth lines count as full errors
-    for gi in range(len(gt_lines)):
-        if gi not in used_g:
-            total_distance += len(gt_lines[gi]['text'])
-
-    return {
-        'elapsed': elapsed,
-        'gt_lines': len(gt_lines),
-        'pred_lines': len(pred_lines),
-        'matched': len(matches),
-        'cer': total_distance / total_chars,
-        'line_recall': len(matches) / len(gt_lines) if gt_lines else 0.0,
-        'precision': len(matches) / len(pred_lines) if pred_lines else 0.0,
-        'mean_iou': sum(ious) / len(ious) if ious else None,
-        'para_matched': para_matched,
-        'gt_blocks': len(gt_block_boxes),
-        'para_iou': sum(para_ious) / len(para_ious) if para_ious else None,
-        'fallbacks': fallback_count,
-        'direct_line_iou': (sum(d for d in direct_ious if d is not None) / len([d for d in direct_ious if d is not None])
-                            if any(d is not None for d in direct_ious) else None),
-    }
-
-
-def find_test_data(paths: List[str]):
-    if paths:
-        candidates = [Path(p) for p in paths]
-    else:
-        candidates = [Path.cwd() / 'test_ocr']
+def find_test_data(paths):
+    extensions = {'.png', '.jpg', '.jpeg', '.webp', '.bmp', '.jxl', '.avif'}
     images = []
-    for candidate in candidates:
-        if candidate.is_dir():
-            # a directory of volume subdirectories with .mokuro files: use every page
-            mokuros = sorted(candidate.glob('*.mokuro'))
-            if mokuros:
-                for mokuro in mokuros:
-                    vol_dir = mokuro.with_suffix('')
-                    if vol_dir.is_dir():
-                        images.extend(sorted(
-                            p for p in vol_dir.iterdir()
-                            if p.suffix.lower() in ('.png', '.jpg', '.jpeg', '.webp', '.bmp', '.jxl', '.avif')
-                        ))
-                continue
-            images.extend(sorted(
-                p for p in candidate.iterdir()
-                if p.suffix.lower() in ('.png', '.jpg', '.jpeg', '.webp', '.bmp', '.jxl', '.avif')
-            ))
-        elif candidate.is_file():
-            images.append(candidate)
-    return images
+    for value in paths or [Path.cwd() / 'test_ocr']:
+        path = Path(value)
+        if path.is_dir():
+            images.extend(sorted(p for p in path.rglob('*') if p.suffix.lower() in extensions))
+        elif path.is_file() and path.suffix.lower() in extensions:
+            images.append(path)
+    return list(dict.fromkeys(images))
 
 
-_BENCHMARK_ONLY_ARGS = ('--region-detector', '--det', '--rec', '--paths')
-
-
-def main():
-    import sys as _sys
-    argparser = argparse.ArgumentParser(prog='neocr-benchmark', description=__doc__)
-    argparser.add_argument('--detector', type=str, help='Detector engine name')
-    argparser.add_argument('--region-detector', type=str, help='Optional region detector (cascade, docs/specs/detector-cascades.md)')
-    argparser.add_argument('--recognizer', type=str, help='Recognizer engine name')
-    argparser.add_argument('--engine', type=str, help='Unified engine name (overrides detector/recognizer)')
-    argparser.add_argument('--paths', nargs='*', default=None, help='Image files or a directory (default: ./test_ocr)')
-    args, _unknown = argparser.parse_known_args()
-
-    # strip benchmark-only flags before importing the main config (its
-    # argparse runs at import and would reject them)
-    argv = list(_sys.argv[1:])
-    cleaned = []
-    i = 0
-    only_flags = set(_BENCHMARK_ONLY_ARGS)
-    while i < len(argv):
-        arg = argv[i]
-        if arg in only_flags:
-            i += 2
+def write_overlay(image, result, path):
+    overlay = image.convert('RGB').copy()
+    draw = ImageDraw.Draw(overlay)
+    colors = {'panel': '#1a73e8', 'balloon': '#8e24aa', 'text': '#009688'}
+    for region in result.layout_regions:
+        if region.kind == 'text_mask':
             continue
-        if any(arg.startswith(f + '=') for f in only_flags):
-            i += 1
-            continue
-        cleaned.append(arg)
-        i += 1
-    _sys.argv = [_sys.argv[0]] + cleaned
+        points = region.polygon
+        color = colors.get(region.kind, '#666666')
+        if points:
+            draw.line([tuple(p) for p in points] + [tuple(points[0])], fill=color, width=2)
+        else:
+            draw.rectangle(_box(region.bounding_box, image.size), outline=color, width=2)
+    for p in result.paragraphs:
+        for line in p.lines:
+            draw.rectangle(_box(line.bounding_box, image.size), outline='#ff6f00', width=2)
+    overlay.save(path)
 
-    from .config import config
 
-    images = find_test_data(args.paths or [])
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--config')
+    parser.add_argument('--pipeline')
+    parser.add_argument('--detector')
+    parser.add_argument('--region-detector')
+    parser.add_argument('--recognizer')
+    parser.add_argument('--engine')
+    parser.add_argument('--paths', nargs='+')
+    parser.add_argument('--hygiene-only', action='store_true', help='Never score sidecars as ground truth.')
+    parser.add_argument('--output', type=Path, help='Write report, JSON OCR and original-coordinate overlay PNGs here.')
+    parser.add_argument('--set', action='append', default=[], metavar='SETTING=VALUE')
+    parser.add_argument('--model-param', action='append', default=[], metavar='ROLE.PARAMETER=VALUE')
+    args = parser.parse_args(argv)
+    from .config import Config
+    from .pipeline_manager import PipelineDescriptor, PipelineManager
+    from .pipeline.settings import merge_settings
+    from .processing.output import _json_default
+
+    manager = PipelineManager(configuration=Config(config_path=args.config))
+    descriptor = manager.resolve(args.pipeline) if args.pipeline else PipelineDescriptor(
+        'benchmark', detector=args.detector, recognizer=args.recognizer,
+        unified=args.engine, region_detector=args.region_detector)
+    if descriptor is None:
+        parser.error('Unknown pipeline')
+    for entry in args.model_param:
+        key, separator, raw = entry.partition('=')
+        role, dot, parameter = key.partition('.')
+        if not separator or not dot:
+            parser.error('--model-param requires role.parameter=value')
+        try:
+            value = json.loads(raw)
+        except ValueError:
+            value = raw
+        descriptor.parameters.setdefault(role, {})[parameter] = value
+    pipeline = manager.build(descriptor)
+    if not pipeline.available:
+        raise RuntimeError('Pipeline could not be loaded from local assets')
+    overrides = {}
+    for entry in args.set:
+        key, separator, raw = entry.partition('=')
+        if not separator:
+            parser.error('--set requires setting=value')
+        try:
+            overrides[key] = json.loads(raw)
+        except ValueError:
+            overrides[key] = raw
+    settings = merge_settings(recommendations=pipeline.settings.values, request_layer=overrides)
+    images = find_test_data(args.paths)
     if not images:
-        logger.error('No test images with matching .json ground truth found')
-        sys.exit(1)
-
-    pipeline = build_pipeline(args.detector, args.recognizer, args.engine, config.get_engine,
-                              language=config.get_general('language'),
-                              region_detector_name=args.region_detector)
-    if pipeline is None or not pipeline.available:
-        logger.error('Requested pipeline is not available')
-        sys.exit(1)
-
-    logger.info(f'Benchmarking {pipeline.readable_name} on {len(images)} image(s)')
-    results = []
-    hygiene_results = []
-    for image_path in images:
-        gt_path = image_path.with_suffix('.json')
-        result = evaluate_image(pipeline, image_path, gt_path)
-        if 'error' in result:
-            logger.warning(f'{image_path.name}: pipeline error: {result["error"]}')
-            continue
-        if not gt_path.exists():
-            hygiene_results.append(result)
-            logger.info(
-                f'{image_path.parent.name}/{image_path.name}: paragraphs {result["paragraphs"]} '
-                f'| overlaps {result["hygiene_overlap_pairs"]} | duplicates {result["hygiene_duplicate_pairs"]} '
-                f'| tiny {result["hygiene_tiny"]} {result["hygiene_tiny_texts"][:4]}'
-            )
-            continue
-        results.append(result)
-        logger.info(
-            f'{image_path.name}: CER {result["cer"]:.3f} | blocks {result["para_matched"]}/{result["gt_blocks"]} '
-            f'(para IoU {result["para_iou"]:.2f}) | lines {result["matched"]}/{result["gt_lines"]} '
-            f'(IoU {result["mean_iou"]:.2f}) | precision {result["precision"]:.2f}'
-        )
-
-    if results:
-        n = len(results)
-        cer = sum(r['cer'] for r in results) / n
-        recall = sum(r['line_recall'] for r in results) / n
-        precision = sum(r['precision'] for r in results) / n
-        elapsed = sum(r['elapsed'] for r in results) / n
-        ious = [r.get('direct_line_iou') for r in results if r.get('direct_line_iou') is not None]
-        fallbacks = sum(r.get('fallbacks', 0) for r in results)
-        para_ious = [r['para_iou'] for r in results if r.get('para_iou') is not None]
-        para_match = sum(r['para_matched'] for r in results)
-        gt_blocks = sum(r['gt_blocks'] for r in results)
-        logger.info(f'== {pipeline.readable_name}: mean CER {cer:.3f} | line recall {recall:.2f} | precision {precision:.2f} '
-                    f'| line IoU {sum(ious)/len(ious) if ious else float("nan"):.2f} | fallbacks {fallbacks} '
-                    f'| blocks {para_match}/{gt_blocks} (para IoU {sum(para_ious)/len(para_ious) if para_ious else float("nan"):.2f}) '
-                    f'| {elapsed:.2f}s/image')
-
-    if hygiene_results:
-        n = len(hygiene_results)
-        overlaps = sum(r['hygiene_overlap_pairs'] for r in hygiene_results)
-        dups = sum(r['hygiene_duplicate_pairs'] for r in hygiene_results)
-        dup_examples = [ex for r in hygiene_results for ex in r['hygiene_dup_examples']][:4]
-        tiny = sum(r['hygiene_tiny'] for r in hygiene_results)
-        elapsed = sum(r['elapsed'] for r in hygiene_results) / n
-        logger.info(f'== hygiene: {n} pages | overlap pairs {overlaps} | duplicate pairs {dups} '
-                    f'| tiny annotations {tiny} | {elapsed:.1f}s/page')
-        for shorter, longer in dup_examples:
-            logger.info(f'   dup: {shorter!r} vs {longer!r}')
+        parser.error('No images found')
+    if args.output:
+        args.output.mkdir(parents=True, exist_ok=True)
+    reports = []
+    for index, path in enumerate(images):
+        with Image.open(path) as opened:
+            image = opened.convert('RGB')
+        start = time.monotonic()
+        result = pipeline.run(image, settings=settings)
+        annotation = path.with_suffix('.json')
+        reference = json.loads(annotation.read_text(encoding='utf-8')) if annotation.exists() and not args.hygiene_only else None
+        report = evaluate_result(result, image.size, reference)
+        report.update(image=str(path), seconds=round(time.monotonic()-start, 3))
+        reports.append(report)
+        print(json.dumps(report, default=_json_default), flush=True)
+        if args.output:
+            name = f'{index:03d}_{path.stem}'
+            (args.output / f'{name}.json').write_text(json.dumps(asdict(result), ensure_ascii=False, default=_json_default), encoding='utf-8')
+            write_overlay(image, result, args.output / f'{name}.png')
+    summary = {'pipeline': pipeline.name, 'settings': settings.values, 'pages': reports,
+               'note': 'No .mokuro content was used as ground truth. Extra text counts as insertions.'}
+    if args.output:
+        (args.output / 'report.json').write_text(json.dumps(summary, ensure_ascii=False, indent=2, default=_json_default), encoding='utf-8')
 
 
 if __name__ == '__main__':

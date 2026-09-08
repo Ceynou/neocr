@@ -1,0 +1,2 @@
+include neocr_config.ini
+recursive-include docs *.md

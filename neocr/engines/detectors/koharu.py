@@ -44,22 +44,27 @@ class KoharuDetector(BaseDetector):
     threading_support = True
     requirements = ['rfdetr', 'safetensors', 'torch']
     model_url = 'https://huggingface.co/mayocream/koharu-layout-rfdetr-seg-2xl-1152'
-    platforms = ['Linux', 'Windows']
+    platforms = []  # Runtime availability is checked when loaded; the card recommends CUDA, not an OS restriction.
     detection_granularity = 'region'
     capabilities = EngineCapabilities(
         symbols=False,
         symbol_bounding_boxes=False,
         words=False,
         word_bounding_boxes=False,
-        lines=True,
-        line_bounding_boxes=True,
+        lines=False,
+        line_bounding_boxes=False,
         paragraphs=False,
         paragraph_bounding_boxes=False,
         masks=True,
         classes=True,
         detection_confidence=True,
         recognition_confidence=False,
+        regions=True,
+        region_bounding_boxes=True,
+        polygons=True,
+        class_labels=CLASS_NAMES,
     )
+    RECOMMENDED_PROCESSING = {'crop_padding_mode': 'none', 'reorder_text': False, 'furigana_filter': False}
 
     PARAMS = [
         Param('threshold_text', float, default=0.25, min=0.0, max=1.0, help='Confidence threshold for text'),
@@ -126,13 +131,14 @@ class KoharuDetector(BaseDetector):
 
     def _detect(self, img: Image.Image) -> OcrDetectionResult:
         w, h = img.size
-        result = self.model.predict(img.convert('RGB'), threshold=min(self.thresholds.values()))
+        result = self.model.predict(img.convert('RGB'), threshold=min(self.thresholds.values()),
+                                    shape=(1152, 1152), include_source_image=False)
 
         detections: List[DetectionData] = []
-        boxes = getattr(result, 'boxes', None)
-        classes = getattr(result, 'class_names', None) or getattr(result, 'classes', None)
-        confidences = getattr(result, 'confidence', None) or getattr(result, 'confidences', None)
-        masks = getattr(result, 'masks', None)
+        boxes = result.xyxy
+        classes = result.class_id
+        confidences = result.confidence
+        masks = result.mask
 
         if boxes is None:
             return OcrDetectionResult(image_properties=ImageProperties(width=w, height=h), detections=[])
@@ -140,7 +146,7 @@ class KoharuDetector(BaseDetector):
         for i, box in enumerate(boxes):
             class_label = None
             if classes is not None and i < len(classes):
-                class_label = str(classes[i])
+                class_label = CLASS_NAMES[int(classes[i])]
             threshold = self.thresholds.get(class_label or '', 0.5)
             confidence = float(confidences[i]) if confidences is not None and i < len(confidences) else None
             if confidence is not None and confidence < threshold:
@@ -165,7 +171,7 @@ class KoharuDetector(BaseDetector):
                 class_index=CLASS_NAMES.index(class_label) if class_label in CLASS_NAMES else None,
                 confidence=confidence,
                 mask=mask,
-                is_vertical=(y2 - y1) > (x2 - x1),
+                is_vertical=None,
             ))
 
         return OcrDetectionResult(

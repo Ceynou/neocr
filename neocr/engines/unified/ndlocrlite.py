@@ -232,4 +232,9 @@ class NdlOcrLiteEngine(BaseUnifiedEngine):
             image_properties=ImageProperties(width=img_width, height=img_height),
             engine_capabilities=self.capabilities,
             paragraphs=paragraphs,
+            layout_regions=self._layout_regions(detection_result, img.size),
         )
+
+    def _layout_regions(self, detections, size):
+        from ...pipeline.pipeline import OcrPipeline
+        return OcrPipeline._layout(detections, self.detector.name, 'unified.detector', size, size, (0, 0))

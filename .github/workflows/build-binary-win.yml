@@ -27,8 +27,9 @@ name: "Build Windows binary"
           The extras to include.
           This is added as suffix to `pip install .`.
           If specified, make sure to include square brackets.
+          Optional model additions: manga-ocr-mobile, paddleocr-vl-manga, detect-ultralytics.
         type: string
-        default: "[faster-png,manga-ocr,ctd,meiki,ndl,hayai,yomitoku,easyocr,rapidocr,winocr,oneocr,lens,screenai,gvision,azure]"
+        default: "[faster-png,manga-ocr,ctd,meiki,ndl,hayai,hayai-onnx,ppocr-v6,yomitoku,easyocr,rapidocr,winocr,oneocr,lens,screenai,gvision,azure]"
     outputs:
       artifact-name:
         description: |-

@@ -71,6 +71,7 @@ class NdlDeimDetector(BaseDetector):
     requirements = ['onnxruntime', 'pyyaml']
     model_url = 'https://github.com/ndl-lab/ndlocr-lite'
     detection_granularity = 'line'
+    text_classes = {NDL_CLASSES[i] for i in LINE_CLASSES}
     capabilities = EngineCapabilities(
         symbols=False,
         symbol_bounding_boxes=False,
@@ -84,6 +85,9 @@ class NdlDeimDetector(BaseDetector):
         classes=True,
         detection_confidence=True,
         recognition_confidence=False,
+        regions=True,
+        region_bounding_boxes=True,
+        class_labels=list(NDL_CLASSES.values()),
     )
     PARAMS = [
         Param('det_conf_threshold', float, default=0.25, min=0.0, max=1.0, help='Detection confidence threshold'),
@@ -197,6 +201,8 @@ class NdlDeimDetector(BaseDetector):
         for b in boxes_f:
             duplicate = False
             for k in kept:
+                if b[5] != k[5]:
+                    continue  # A line inside a text block is not a duplicate layout class.
                 ix1, iy1 = max(b[0], k[0]), max(b[1], k[1])
                 ix2, iy2 = min(b[2], k[2]), min(b[3], k[3])
                 if ix2 <= ix1 or iy2 <= iy1:
@@ -204,7 +210,7 @@ class NdlDeimDetector(BaseDetector):
                 inter = (ix2 - ix1) * (iy2 - iy1)
                 area_b = (b[2] - b[0]) * (b[3] - b[1])
                 area_k = (k[2] - k[0]) * (k[3] - k[1])
-                if inter / min(area_b, area_k) > self.iou_threshold:
+                if inter / max(area_b + area_k - inter, 1e-9) > self.iou_threshold:
                     duplicate = True
                     break
             if not duplicate:

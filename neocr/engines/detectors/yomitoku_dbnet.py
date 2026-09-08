@@ -17,7 +17,7 @@ import numpy as np
 from loguru import logger
 from PIL import Image
 
-from ...engines.models import ModelFamily, ModelSpec, device_preference, log_model_resolved
+from ...engines.models import ModelFamily, ModelSpec, device_preference, resolve_asset
 from ...pipeline.base import BaseDetector, Param, resolve_params
 from ...pipeline.data_types import DetectionData, EngineCapabilities, ImageProperties, OcrDetectionResult
 from ...pipeline.utils import input_to_pil_image, quad_to_bounding_box
@@ -30,20 +30,19 @@ YOMITOKU_DBNET_FAMILY = ModelFamily(
     ],
 )
 
-import cv2
-
-
 class YomitokuDbnetDetector(BaseDetector):
     name = 'yomitoku_dbnet'
     readable_name = 'YomiToku DBNet'
     key = 'B'
     config_entry = 'yomitoku_dbnet'
     local = True
-    languages = ['ja', 'en']
+    languages = ['*']
     threading_support = True
     requirements = ['torch', 'torchvision', 'opencv-python-headless', 'pyclipper', 'shapely']
     model_url = 'https://huggingface.co/KotaroKinoshita/yomitoku-text-detector-dbnet-open-beta'
     detection_granularity = 'line'
+    MODEL_REPO = 'KotaroKinoshita/yomitoku-text-detector-dbnet-open-beta'
+    RECOMMENDED_PROCESSING = {'deskew': True, 'reorder_text': True, 'furigana_filter': True, 'crop_padding_mode': 'none'}
     capabilities = EngineCapabilities(
         symbols=False,
         symbol_bounding_boxes=False,
@@ -57,13 +56,14 @@ class YomitokuDbnetDetector(BaseDetector):
         classes=False,
         detection_confidence=True,
         recognition_confidence=False,
+        polygons=True,
     )
 
     PARAMS = [
         Param('repo_id', str, default=None, help='HuggingFace repository override'),
         Param('thresh', float, default=0.2, min=0.0, max=1.0, help='Binarization threshold'),
         Param('box_thresh', float, default=0.5, min=0.0, max=1.0, help='Box score threshold'),
-        Param('unclip_ratio', float, default=7.0, min=0.1, max=32.0, help='Box expansion ratio'),
+        Param('unclip_ratio', float, default=2.0, min=0.1, max=10.0, help='DB contour expansion. 2.0 is the installed upstream family default; larger values can include neighboring text.'),
         Param('max_candidates', int, default=1500, min=1, help='Max candidate boxes'),
         Param('min_size', int, default=2, min=1, help='Minimum box size in pixels'),
         Param('shortest_size', int, default=1280, min=128, max=4096, help='Resize shortest edge to'),
@@ -84,7 +84,7 @@ class YomitokuDbnetDetector(BaseDetector):
             logger.warning(f'Dependencies not available ({e}), YomiToku DBNet will not work!')
             return
 
-        repo_id = config.get('repo_id') or YOMITOKU_DBNET_FAMILY.default().repo_id
+        repo_id = config.get('repo_id') or self.MODEL_REPO
         self.device = device_preference({'force_cpu': params['force_cpu'], 'device': params['device']})
         logger.info(f'Loading YomiToku DBNet model, using device {self.device}')
         cfg = SimpleNamespace(
@@ -94,11 +94,10 @@ class YomitokuDbnetDetector(BaseDetector):
             post_process={'min_size': 2, 'thresh': 0.2, 'box_thresh': 0.5, 'max_candidates': 1500, 'unclip_ratio': 7.0},
         )
         try:
-            from huggingface_hub import hf_hub_download
             from safetensors.torch import load_file
-            weights_path = hf_hub_download(repo_id, 'model.safetensors')
+            weights_path = resolve_asset(repo_id, 'model.safetensors', params, self.name)
             self.model = DBNet(cfg)
-            self.model.load_state_dict(load_file(weights_path))
+            self.model.load_state_dict(load_file(str(weights_path)), strict=True)
         except Exception as e:
             logger.warning(f'Could not load YomiToku DBNet model: {e}')
             return
@@ -121,6 +120,7 @@ class YomitokuDbnetDetector(BaseDetector):
         logger.info(f'{self.readable_name} ready')
 
     def _preprocess(self, img: Image.Image):
+        import cv2
         # PIL RGB -> BGR float (mirrors the original BGR pipeline)
         arr = np.asarray(img.convert('RGB'))[:, :, ::-1].copy().astype(np.float32)
         h, w = arr.shape[:2]
@@ -135,8 +135,8 @@ class YomitokuDbnetDetector(BaseDetector):
         new_w = max(int(new_w / 32) * 32, 32)
         new_h = max(int(new_h / 32) * 32, 32)
         arr = cv2.resize(arr, (new_w, new_h))
-        # BGR -> RGB, normalize
-        arr = arr[:, :, ::-1] / 255.0
+        # Upstream's BGR input is reversed twice in preprocessing; keep BGR here.
+        arr = arr / 255.0
         arr = (arr - np.array([0.485, 0.456, 0.406])) / np.array([0.229, 0.224, 0.225])
         tensor = self._torch.as_tensor(arr.astype(np.float32).transpose(2, 0, 1))[None]
         return tensor
@@ -171,3 +171,13 @@ class YomitokuDbnetDetector(BaseDetector):
             image_properties=ImageProperties(width=w, height=h),
             detections=detections,
         )
+
+
+class YomitokuDbnetV21Detector(YomitokuDbnetDetector):
+    name = 'yomitoku_dbnet_v2_1'
+    readable_name = 'YomiToku DBNet v2.1'
+    config_entry = name
+    MODEL_REPO = 'KotaroKinoshita/yomitoku-text-detector-dbnet-v2_1'
+    model_url = f'https://huggingface.co/{MODEL_REPO}'
+    _family_for_payload = ModelFamily(name, [ModelSpec(
+        'model.safetensors', repo_id=MODEL_REPO, backend='torch', precision='fp32')])

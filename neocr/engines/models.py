@@ -5,12 +5,12 @@ Handles fetching model files from the HuggingFace Hub (honoring the shared
 HF cache) or from direct URLs, with support for multiple variants
 (safetensors, onnx, tflite, pt, ...) and sizes. Engines describe their
 models declaratively with `ModelSpec`s and resolve them to local paths at
-init time; first use downloads automatically.
+init time; downloads require explicit permission.
 """
 
 import os
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -123,18 +123,54 @@ def _download_direct(url: str, destination: Path):
         raise e
 
 
-def _hf_download(spec: ModelSpec) -> Path:
+def _hf_download(spec: ModelSpec, offline=False) -> Path:
     from huggingface_hub import hf_hub_download
     kwargs = {'repo_id': spec.repo_id, 'filename': spec.filename}
     if spec.revision:
         kwargs['revision'] = spec.revision
-    path = hf_hub_download(**kwargs)
+    try:
+        path = hf_hub_download(**kwargs, local_files_only=True)
+    except Exception:
+        if offline or downloads_disabled():
+            raise FileNotFoundError(f'Model asset is not cached: {spec.repo_id}/{spec.filename}. Enable downloads explicitly or provide model_path.')
+        path = hf_hub_download(**kwargs)
     return Path(path)
 
 
-def resolve_model(spec: ModelSpec, engine_name: str = '', cache_dir: Optional[Path] = None) -> Path:
+def downloads_disabled(config=None):
+    return (bool((config or {}).get('offline')) or os.environ.get('NEOCR_ALLOW_MODEL_DOWNLOADS') != '1'
+            or os.environ.get('HF_HUB_OFFLINE', '0').lower() in ('1', 'true'))
+
+
+def resolve_asset(repo_id, filename, config=None, engine_name=''):
+    config = dict(config or {})
+    directory = config.get('model_path')
+    if directory:
+        path = Path(directory).expanduser()
+        candidate = path / filename if path.is_dir() else path
+        if not candidate.is_file():
+            raise FileNotFoundError(f'Missing model asset: {candidate}')
+        return candidate
+    spec = ModelSpec(filename=filename, repo_id=config.get('repo_id') or repo_id,
+                     revision=config.get('revision'))
+    return resolve_model(spec, engine_name, offline=downloads_disabled(config))
+
+
+def resolve_repository(repo_id, config=None):
+    """Return a cached repository directory for multi-file Transformers loaders."""
+    from huggingface_hub import snapshot_download
+    config = dict(config or {})
+    source = config.get('model_path') or config.get('repo_id') or repo_id
+    if Path(source).expanduser().is_dir():
+        return str(Path(source).expanduser())
+    if config.get('model_path'):
+        raise FileNotFoundError(f'Configured model repository does not exist: {source}')
+    return snapshot_download(source, revision=config.get('revision'), local_files_only=downloads_disabled(config))
+
+
+def resolve_model(spec: ModelSpec, engine_name: str = '', cache_dir: Optional[Path] = None, *, offline=False) -> Path:
     """
-    Resolve a ModelSpec to a local file path, downloading on first use.
+    Resolve a ModelSpec locally; download only with explicit permission.
 
     Order: HuggingFace hub cache/download when repo_id is set (the standard
     HF cache under ~/.cache/huggingface is shared and reused), otherwise a
@@ -142,7 +178,7 @@ def resolve_model(spec: ModelSpec, engine_name: str = '', cache_dir: Optional[Pa
     """
     if spec.repo_id:
         try:
-            return _hf_download(spec)
+            return _hf_download(spec, offline=offline)
         except ImportError:
             logger.warning('huggingface_hub not available, falling back to direct URL if provided')
         except Exception as e:
@@ -154,6 +190,8 @@ def resolve_model(spec: ModelSpec, engine_name: str = '', cache_dir: Optional[Pa
         base = Path(cache_dir) if cache_dir else DEFAULT_MODEL_CACHE
         destination = base / (engine_name or 'shared') / spec.filename
         if not destination.exists():
+            if offline or downloads_disabled():
+                raise FileNotFoundError(f'Model asset is not cached: {destination}')
             _download_direct(spec.url, destination)
         return destination
 
@@ -173,50 +211,19 @@ def select_spec(family: ModelFamily, engine_name: str, config: Optional[Dict] = 
     """
     config = config or {}
 
-    variant = config.get('variant')
-    size = config.get('size')
-    backend = config.get('backend')
-    precision = config.get('precision')
-
-    # 1. explicit selection wins outright (variant narrows by size when both given)
-    if variant:
-        specs = [s for s in family.specs if s.variant == variant]
-        if not specs:
-            raise ValueError(f'Unknown variant "{variant}" for {engine_name}, available: {family.variants()}')
-        if size:
-            narrowed = [s for s in specs if s.size == size]
-            if not narrowed:
-                logger.warning(f'No {variant} variant for size "{size}" in {engine_name}; using variant alone')
-            else:
-                specs = narrowed
-        return specs[0]
-    if backend or precision:
-        spec = family.by_backend(backend or '', precision=precision, size=size)
-        if spec is not None:
-            return spec
-        if backend:
-            logger.warning(f'Backend "{backend}"{" precision " + precision if precision else ""} not available for {engine_name}, falling back to preference order')
-    # 2/3. backend override or global preference order, narrowed by size
-    order = []
-    if backend and not precision:
-        order.append(backend)
-    for entry in (preference or DEFAULT_BACKEND_PREFERENCE):
-        if entry not in order:
-            order.append(entry)
-
-    candidates = [s for s in family.specs if (size is None or s.size == size)]
+    selection = {key: config[key] for key in ('variant', 'size', 'backend', 'precision') if config.get(key)}
+    candidates = [spec for spec in family.specs if all(getattr(spec, key) == value for key, value in selection.items())]
     if not candidates:
-        raise ValueError(f'Unknown size "{size}" for {engine_name}, available: {family.sizes()}')
-    for candidate in order:
+        raise ValueError(f'No model matches {selection} for {engine_name}')
+    for candidate in (preference or DEFAULT_BACKEND_PREFERENCE):
         for spec in candidates:
             if spec.backend == candidate:
                 if available_backends is not None and candidate not in available_backends:
                     continue
                 return spec
 
-    # 4. family default (even when its backend is unavailable — the engine
-    # will report unavailable with a clear message)
-    return family.default()
+    # Missing runtimes must not substitute a different requested checkpoint.
+    return candidates[0]
 
 
 def resolve_family(family: ModelFamily, engine_name: str, config: Optional[Dict] = None, cache_dir: Optional[Path] = None,
@@ -229,24 +236,27 @@ def resolve_family(family: ModelFamily, engine_name: str, config: Optional[Dict]
     entirely). Spec selection follows docs/specs/model-backends.md §3.
     """
     config = config or {}
+    spec = select_spec(family, engine_name, config, preference=preference)
     explicit = config.get('model_path')
     if explicit:
-        path = Path(explicit)
-        if path.exists():
+        path = Path(explicit).expanduser()
+        if path.is_dir():
+            path = path / spec.filename
+        if path.is_file():
             return path
-        logger.warning(f'Configured model_path does not exist: {path}, falling back to automatic resolution')
+        raise FileNotFoundError(f'Configured model_path does not exist: {path}')
 
-    spec = select_spec(family, engine_name, config, preference=preference)
-    return resolve_model(spec, engine_name=engine_name, cache_dir=cache_dir)
+    overrides = {key: config[key] for key in ('repo_id', 'url', 'filename', 'revision') if config.get(key)}
+    if 'url' in overrides and 'repo_id' not in overrides:
+        overrides['repo_id'] = None
+    spec = replace(spec, **overrides)
+    return resolve_model(spec, engine_name=engine_name, cache_dir=cache_dir, offline=downloads_disabled(config))
 
 
 def selected_spec(family: ModelFamily, engine_name: str, config: Optional[Dict] = None,
                   preference: Optional[List[str]] = None) -> ModelSpec:
     """Resolve which ModelSpec a config selects, without downloading."""
     config = config or {}
-    explicit = config.get('model_path')
-    if explicit and Path(explicit).exists():
-        return family.default()
     return select_spec(family, engine_name, config, preference=preference)
 
 
@@ -257,12 +267,9 @@ def resolve_with_legacy_dir(family: ModelFamily, engine_name: str, config: Optio
     neocr version) to avoid re-downloading.
     """
     config = config or {}
-    spec = family.default()
-    variant = config.get('variant')
-    if variant:
-        by_variant = family.by_variant(variant)
-        if by_variant is not None:
-            spec = by_variant
+    if any(config.get(key) for key in ('model_path', 'repo_id', 'url', 'revision', 'filename')):
+        return resolve_family(family, engine_name, config, cache_dir)
+    spec = select_spec(family, engine_name, config)
 
     if legacy_dir and spec.filename:
         legacy_candidate = Path(legacy_dir) / spec.filename
@@ -293,6 +300,8 @@ def device_preference(config: Optional[Dict] = None, force_cpu_key: str = 'force
     config = config or {}
     if config.get(force_cpu_key, False):
         return 'cpu'
+    if config.get('device') and config['device'] != 'auto':
+        return str(config['device'])
     try:
         import torch
     except ImportError:

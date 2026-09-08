@@ -27,7 +27,7 @@ import numpy as np
 from loguru import logger
 from PIL import Image
 
-from ...engines.models import ModelFamily, ModelSpec, device_preference, resolve_family
+from ...engines.models import ModelFamily, ModelSpec, device_preference, resolve_asset, resolve_repository
 from ...pipeline.base import BaseRecognizer, Choice, Param, resolve_params
 from ...pipeline.data_types import DetectionData, EngineCapabilities, OcrTextResult, RecognitionData
 
@@ -71,6 +71,9 @@ class HayaiRecognizer(BaseRecognizer):
     requirements = ['torch+transformers (torch backend) or onnxruntime+tokenizers (onnx backend)']
     model_url = 'https://huggingface.co/JustANormalTinkerer/hayai-ocr-v2'
     SETTING_OVERRIDES = ['language', 'normalization_nfkc', 'normalization_cjk_spaces', 'normalization_strip_control']
+    RECOMMENDED_PROCESSING = {'normalization_nfkc': True, 'normalization_cjk_spaces': True,
+                              'normalization_strip_control': True, 'crop_padding_mode': 'none'}
+    _family_for_payload = HAYAI_FAMILY
     capabilities = EngineCapabilities(
         symbols=False,
         symbol_bounding_boxes=False,
@@ -84,6 +87,7 @@ class HayaiRecognizer(BaseRecognizer):
         classes=False,
         detection_confidence=False,
         recognition_confidence=False,
+        regions=True,
     )
     PARAMS = [
         Param('backend', choices=Choice(['torch', 'onnx']), default='torch', help='Runtime backend'),
@@ -92,7 +96,7 @@ class HayaiRecognizer(BaseRecognizer):
         Param('repo_id', str, default=None, help='HuggingFace repository override (torch backend)'),
         Param('max_num_patches', int, default=256, min=16, max=512, help='Max vision patches (256 standard, 384/512 dense text)'),
         Param('max_new_tokens', int, default=128, min=1, max=512, help='Max generated tokens'),
-        Param('num_beams', int, default=4, min=1, max=8, help='Beam search width (torch backend only)'),
+        Param('num_beams', int, default=1, min=1, max=8, help='Greedy (1) is now recommended for Japanese by the cached model card; four beams was an older recommendation.'),
         Param('batch_size', int, default=8, min=1, help='Crop batch size'),
         Param('force_cpu', bool, default=False, help='Force CPU inference'),
         Param('device', str, default='auto', help='cpu/cuda/mps/auto'),
@@ -105,6 +109,7 @@ class HayaiRecognizer(BaseRecognizer):
         self.max_num_patches = params['max_num_patches']
         self.max_new_tokens = params['max_new_tokens']
         self.batch_size = params['batch_size']
+        self.params = params
 
         if params['backend'] == 'onnx':
             self._init_onnx(params)
@@ -125,12 +130,13 @@ class HayaiRecognizer(BaseRecognizer):
         except ImportError:
             logger.warning('torch/transformers not available, Hayai OCR (torch backend) will not work!')
             return
-        repo_id = params['repo_id'] or HAYAI_FAMILY.by_variant('transformers').repo_id
+        repo_id = resolve_repository(HAYAI_FAMILY.by_variant('transformers').repo_id, params)
         logger.info(f'Loading Hayai OCR model (torch), using device {self.device}')
         try:
-            self.model = AutoModel.from_pretrained(repo_id, trust_remote_code=True).to(self.device).eval()
-            self.tokenizer = PreTrainedTokenizerFast.from_pretrained(repo_id)
-            self.processor = AutoProcessor.from_pretrained('google/siglip2-base-patch16-naflex')
+            self.model = AutoModel.from_pretrained(repo_id, trust_remote_code=True, local_files_only=True).to(self.device).eval()
+            self.tokenizer = PreTrainedTokenizerFast.from_pretrained(repo_id, local_files_only=True)
+            self.processor = AutoProcessor.from_pretrained(
+                resolve_repository('google/siglip2-base-patch16-naflex', {'offline': params.get('offline')}), local_files_only=True)
         except Exception as e:
             logger.warning(f'Could not load Hayai OCR model: {e}')
             return
@@ -145,7 +151,6 @@ class HayaiRecognizer(BaseRecognizer):
         try:
             import onnxruntime as ort
             from tokenizers import Tokenizer
-            from huggingface_hub import hf_hub_download
         except ImportError:
             logger.warning('onnxruntime/tokenizers not available, Hayai OCR (onnx backend) will not work!')
             return
@@ -164,16 +169,23 @@ class HayaiRecognizer(BaseRecognizer):
 
         logger.info(f'Loading Hayai OCR model (onnx {precision}), using device {self.device}')
         try:
-            enc_path = hf_hub_download(HAYAI_ONNX_REPO, enc_file)
-            dec_path = hf_hub_download(HAYAI_ONNX_REPO, dec_file)
-            base_path = hf_hub_download(HAYAI_ONNX_REPO, 'onnx/position_base.npy')
-            tok_path = hf_hub_download(HAYAI_ONNX_REPO, 'tokenizer.json')
+            cfg = dict(params)
+            if cfg.get('repo_id') == HAYAI_FAMILY.by_variant('transformers').repo_id:
+                cfg.pop('repo_id')  # Older saved configs used the torch repo for both backends.
+            enc_path = resolve_asset(HAYAI_ONNX_REPO, enc_file, cfg)
+            dec_path = resolve_asset(HAYAI_ONNX_REPO, dec_file, cfg)
+            if precision == 'fp32':
+                for filename in (enc_file + '.data', dec_file + '.data'):
+                    resolve_asset(HAYAI_ONNX_REPO, filename, cfg)
+            base_path = resolve_asset(HAYAI_ONNX_REPO, 'onnx/position_base.npy', cfg)
+            tok_path = resolve_asset(HAYAI_ONNX_REPO, 'tokenizer.json', cfg)
         except Exception as e:
             logger.warning(f'Could not fetch Hayai OCR onnx models: {e}')
             return
 
         opts = ort.SessionOptions()
         opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        opts.intra_op_num_threads = 1
         providers = ['CPUExecutionProvider']
         if self.device == 'cuda':
             providers = ['CUDAExecutionProvider', 'CPUExecutionProvider']
@@ -264,9 +276,10 @@ class HayaiRecognizer(BaseRecognizer):
         gy, gx = np.expand_dims(gy, 1).repeat(pw, axis=1), np.expand_dims(gx, 0).repeat(ph, axis=0)
         vis = np.concatenate([gy, gx], -1).reshape(ph * pw, D_AXIS)
         cos_vis, sin_vis = np.cos(vis), np.sin(vis)
-        tf = np.concatenate([np.outer(np.arange(MAX_TEXT, dtype=np.float32), freqs)] * 2, -1)
+        max_text = self.max_new_tokens + 1
+        tf = np.concatenate([np.outer(np.arange(max_text, dtype=np.float32), freqs)] * 2, -1)
         cos_t, sin_t = np.cos(tf), np.sin(tf)
-        total = self._onnx_max_patches + MAX_TEXT
+        total = self._onnx_max_patches + max_text
         cos = np.ones((1, total, D_AXIS), dtype=np.float32)
         sin = np.zeros((1, total, D_AXIS), dtype=np.float32)
         cos[0, : ph * pw] = cos_vis
@@ -309,8 +322,6 @@ class HayaiRecognizer(BaseRecognizer):
             if nxt in (self._eos, self._pad):
                 break
             generated.append(nxt)
-            if len(generated) >= MAX_TEXT:
-                break
         ids = [i for i in generated[1:] if i not in (self._eos, self._pad)]
         return self._tok.decode(ids, skip_special_tokens=True)
 
@@ -318,16 +329,21 @@ class HayaiRecognizer(BaseRecognizer):
 
     def recognize_texts(self, image, crops, detections: Optional[List[DetectionData]] = None) -> OcrTextResult:
         results = []
+        if self._backend_tag == 'torch':
+            for start in range(0, len(crops), self.batch_size):
+                batch = [crop.convert('RGB') for crop in crops[start:start+self.batch_size]]
+                inputs = self.processor(images=batch, max_num_patches=self.max_num_patches, return_tensors='pt').to(self.device)
+                with self._torch.inference_mode():
+                    texts = self.model.generate(pixel_values=inputs['pixel_values'],
+                        pixel_attention_mask=inputs['pixel_attention_mask'], spatial_shapes=inputs['spatial_shapes'],
+                        tokenizer=self.tokenizer, max_new_tokens=self.max_new_tokens,
+                        num_beams=self.num_beams, repetition_penalty=1.0)
+                for i, text in enumerate(texts, start):
+                    results.append(RecognitionData(text, is_vertical=detections[i].is_vertical if detections else None))
+            return OcrTextResult(results)
         for i, crop in enumerate(crops):
             detection = detections[i] if detections and i < len(detections) else None
-            try:
-                if self._backend_tag == 'onnx':
-                    text = self._onnx_read(crop)
-                else:
-                    text = self._torch_read(crop)
-            except Exception as e:
-                logger.warning(f'Hayai OCR failed on crop {i}: {e}')
-                text = ''
+            text = self._onnx_read(crop)
             results.append(RecognitionData(
                 text=text,
                 is_vertical=(detection.is_vertical if detection is not None and detection.is_vertical is not None else None),

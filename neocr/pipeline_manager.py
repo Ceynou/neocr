@@ -1,337 +1,261 @@
-"""
-Pipeline lifecycle management (docs/specs/pipeline-management.md).
-
-Known pipelines are describable without loading weights: named
-[pipeline.*] sections, unified engines, detector+recognizer pairs and
-bare recognizers. Loaded pipelines stay resident; optional LRU eviction
-caps lazily-loaded ones (pipeline_cache_max).
-"""
+"""Named pipelines, validated recommendations, and on-demand model loading."""
 
 import re
 import threading
 import time
-from typing import Callable, Dict, List, Optional
 
 from loguru import logger
 
 from .config import config
-from .engines.registry import AVAILABLE_DETECTORS, AVAILABLE_RECOGNIZERS, AVAILABLE_UNIFIED
+from .engines.registry import AVAILABLE_DETECTORS, AVAILABLE_RECOGNIZERS, AVAILABLE_UNIFIED, get_engine_class
 from .pipeline.pipeline import OcrPipeline, build_pipeline
-from .pipeline.settings import GLOBAL_ONLY_KEYS, LAYERABLE_DEFAULTS, Settings, merge_settings
+from .pipeline.settings import LAYERABLE_DEFAULTS, merge_settings, recommended_processing, validate_processing
 
 _NAME_RE = re.compile(r'^[a-z0-9_]+$')
+_ROLES = ('region_detector', 'detector', 'recognizer', 'unified')
+REMOVED_ENGINES = {'lordtrilink': 'Use animetext or shadowb for text regions.',
+                   'manga_ocr_tflite': 'Use manga_ocr_mobile or manga_ocr.'}
 
 
 class PipelineDescriptor:
-    """A known pipeline: describable without loading weights."""
-
     def __init__(self, name, detector=None, recognizer=None, unified=None, region_detector=None,
-                 settings=None, named=False):
+                 settings=None, named=False, parameters=None):
         self.name = name
-        self.detector = detector
-        self.recognizer = recognizer
-        self.unified = unified
+        self.detector, self.recognizer, self.unified = detector, recognizer, unified
         self.region_detector = region_detector
         self.settings = settings or {}
+        self.parameters = parameters or {}
         self.named = named
 
-    def describe(self) -> dict:
-        return {
-            'name': self.name,
-            'detector': self.detector,
-            'recognizer': self.recognizer,
-            'unified': self.unified,
-            'region_detector': self.region_detector,
-            'settings': self.settings,
-            'named': self.named,
-            'readable_name': self.readable_name(),
-        }
-
-    def readable_name(self) -> str:
-        from .engines.registry import get_engine_class
-        parts = []
-        for kind, name in (('unified', self.unified), ('detector', self.detector), ('recognizer', self.recognizer)):
+    def engine_classes(self):
+        if self.unified and any((self.region_detector, self.detector, self.recognizer)):
+            raise ValueError('A unified engine cannot be combined with other stages')
+        if not self.unified and not self.recognizer:
+            raise ValueError('A pipeline requires a recognizer or unified engine')
+        if self.region_detector and not self.detector:
+            raise ValueError('A region detector requires a line detector')
+        classes = {}
+        for role in _ROLES:
+            name = getattr(self, role)
             if not name:
                 continue
-            cls = get_engine_class(name, kind)
-            parts.append(cls.readable_name if cls else name)
-        return ' + '.join(parts) if parts else self.name
+            cls = get_engine_class(name, 'detector' if role == 'region_detector' else role)
+            if cls is None:
+                raise ValueError(f'Unknown or removed engine {name!r}. {REMOVED_ENGINES.get(name, "")}')
+            classes[role] = cls
+        if self.region_detector:
+            OcrPipeline._validate_cascade(classes['region_detector'], classes['detector'])
+        for role, parameters in self.parameters.items():
+            if role not in classes:
+                raise ValueError(f'Parameters supplied for an unselected stage: {role}')
+            schema = {param.name: param for param in getattr(classes[role], 'PARAMS', [])}
+            for key, value in parameters.items():
+                if key in schema:
+                    schema[key].validate(value)
+                elif key not in ('repo_id', 'url', 'revision', 'filename', 'model_path', 'offline'):
+                    raise ValueError(f'Unknown {role} parameter: {key}')
+        return classes
+
+    def readable_name(self):
+        try:
+            return ' + '.join(cls.readable_name for cls in self.engine_classes().values())
+        except ValueError:
+            return self.name + ' (requires migration)'
+
+    def describe(self):
+        from dataclasses import asdict
+        from copy import deepcopy
+        classes = self.engine_classes()
+        recommendations = recommended_processing(**classes, language=self.settings.get('language'))
+        effective = merge_settings(recommendations=recommendations, pipeline_layer=self.settings)
+        if self.unified:
+            capabilities = classes['unified'].capabilities
+        elif self.region_detector:
+            capabilities = OcrPipeline._cascade_capabilities(classes['region_detector'], classes['detector'], classes['recognizer'])
+        else:
+            capabilities = OcrPipeline._merged_capabilities(classes.get('detector'), classes['recognizer'])
+        recognizer = classes.get('recognizer') or classes.get('unified')
+        return {
+            'name': self.name, 'readable_name': self.readable_name(), 'named': self.named,
+            'engines': {role: getattr(self, role) for role in _ROLES},
+            'capabilities': asdict(capabilities), 'settings': effective.values,
+            'setting_sources': effective.sources, 'recommendations': recommendations,
+            'parameters': deepcopy(self.parameters),
+            'languages': list(getattr(recognizer, 'languages', []) or ['*']),
+        }
 
 
 class PipelineManager:
-    def __init__(self, global_settings: Optional[dict] = None):
-        self.global_settings = global_settings or {}
-        self._loaded: Dict[str, OcrPipeline] = {}
-        self._lru: Dict[str, float] = {}
-        self._preloaded_names: List[str] = []
+    def __init__(self, global_settings=None, configuration=None):
+        self.config = configuration or config
+        self._loaded = {}
+        self._lru = {}
+        self._preloaded_names = set()
+        self.errors = {}
         self._lock = threading.RLock()
-        self._engine_config_cache = {}
 
-    # ------------------------------------------------------------- sections
+    def pipeline_sections(self):
+        return self.config.pipeline_sections()
 
-    def pipeline_sections(self) -> Dict[str, dict]:
-        """Named [pipeline.<name>] sections from the parsed config."""
-        sections = {}
-        raw = getattr(config, '_Config__engine_config') or {}
-        for key, value in raw.items():
-            if key.startswith('pipeline.'):
-                name = key[len('pipeline.'):]
-                if _NAME_RE.match(name):
-                    sections[name] = value
-                else:
-                    logger.warning(f'Invalid pipeline section name "{key}" (must match [a-z0-9_]+)')
-        return sections
-
-    def parse_section(self, name: str, section: dict) -> Optional[PipelineDescriptor]:
-        unified = str(section.get('unified') or '').strip().lower() or None
-        detector = str(section.get('detector') or '').strip().lower() or None
-        recognizer = str(section.get('recognizer') or '').strip().lower() or None
-        region_detector = str(section.get('region_detector') or '').strip().lower() or None
-
-        if unified:
-            if detector or recognizer or region_detector:
-                logger.warning(f'Pipeline "{name}": unified is mutually exclusive with detector/recognizer/region_detector; using unified')
-            detector = recognizer = region_detector = None
-        elif not recognizer:
-            logger.warning(f'Pipeline "{name}": needs a unified engine or a recognizer')
+    def parse_section(self, name, section):
+        if not _NAME_RE.fullmatch(name):
+            raise ValueError('Pipeline names must use lowercase letters, digits and underscores')
+        roles = {role: str(section.get(role) or '').strip().lower() or None for role in _ROLES}
+        if roles['unified'] and any(roles[role] for role in _ROLES[:-1]):
+            raise ValueError(f'{name}: a unified engine cannot be combined with other stages')
+        if not roles['unified'] and not roles['recognizer']:
             return None
-
-        if region_detector and not detector:
-            logger.warning(f'Pipeline "{name}": region_detector requires a line detector')
+        if roles['region_detector'] and not roles['detector']:
             return None
-
-        settings = {}
+        settings, parameters = {}, {}
         for key, value in section.items():
-            if key in ('unified', 'detector', 'recognizer', 'region_detector', 'preload'):
+            if key in (*_ROLES, 'preload'):
                 continue
-            if key in GLOBAL_ONLY_KEYS and key not in LAYERABLE_DEFAULTS:
-                logger.warning(f'Pipeline "{name}": "{key}" is global-only; ignoring')
-                continue
-            if key in LAYERABLE_DEFAULTS:
+            role, dot, parameter = key.partition('.')
+            if dot and role in _ROLES:
+                parameters.setdefault(role, {})[parameter] = value
+            elif key in LAYERABLE_DEFAULTS or key == 'normalization':
                 settings[key] = value
             else:
-                logger.warning(f'Pipeline "{name}": unknown setting "{key}"; ignoring')
+                raise ValueError(f'{name}: {key!r} is not a pipeline setting')
+        descriptor = PipelineDescriptor(name, **roles, settings=validate_processing(settings),
+                                        parameters=parameters, named=True)
+        descriptor.engine_classes()
+        return descriptor
 
-        return PipelineDescriptor(name, detector=detector, recognizer=recognizer, unified=unified,
-                                  region_detector=region_detector, settings=settings, named=True)
-
-    # ------------------------------------------------------------- known set
-
-    def resolve(self, name: str) -> Optional[PipelineDescriptor]:
-        """Resolve a name: [pipeline.X] section → unified → pair → recognizer."""
+    def resolve(self, name):
         name = name.strip().lower()
         section = self.pipeline_sections().get(name)
         if section is not None:
             return self.parse_section(name, section)
+        if name in REMOVED_ENGINES:
+            raise ValueError(f'{name} has been removed. {REMOVED_ENGINES[name]}')
         if name in AVAILABLE_UNIFIED:
             return PipelineDescriptor(name, unified=name)
-        if '+' in name:
-            parts = name.split('+')
-            if len(parts) == 2 and parts[0] in AVAILABLE_DETECTORS and parts[1] in AVAILABLE_RECOGNIZERS:
-                return PipelineDescriptor(name, detector=parts[0], recognizer=parts[1])
+        parts = name.split('+')
+        if len(parts) == 2 and parts[0] in AVAILABLE_DETECTORS and parts[1] in AVAILABLE_RECOGNIZERS:
+            return PipelineDescriptor(name, detector=parts[0], recognizer=parts[1])
+        if len(parts) == 3 and all(part in AVAILABLE_DETECTORS for part in parts[:2]) and parts[2] in AVAILABLE_RECOGNIZERS:
+            return PipelineDescriptor(name, region_detector=parts[0], detector=parts[1], recognizer=parts[2])
         if name in AVAILABLE_RECOGNIZERS:
             return PipelineDescriptor(name, recognizer=name)
         return None
 
-    def known_pipelines(self, limit_pairs: bool = True) -> Dict[str, PipelineDescriptor]:
-        known: Dict[str, PipelineDescriptor] = {}
+    def known_pipelines(self, limit_pairs=True):
+        known = {}
         for name, section in self.pipeline_sections().items():
-            descriptor = self.parse_section(name, section)
-            if descriptor:
-                known[name] = descriptor
+            try:
+                descriptor = self.parse_section(name, section)
+                if descriptor:
+                    known[name] = descriptor
+            except ValueError as error:
+                logger.warning(str(error))
         for name in AVAILABLE_UNIFIED:
-            if name not in known:
-                known[name] = PipelineDescriptor(name, unified=name)
+            known.setdefault(name, PipelineDescriptor(name, unified=name))
         for det in AVAILABLE_DETECTORS:
             for rec in AVAILABLE_RECOGNIZERS:
-                pair = f'{det}+{rec}'
-                if pair not in known:
-                    known[pair] = PipelineDescriptor(pair, detector=det, recognizer=rec)
+                name = f'{det}+{rec}'
+                known.setdefault(name, PipelineDescriptor(name, detector=det, recognizer=rec))
         for rec in AVAILABLE_RECOGNIZERS:
-            if rec not in known:
-                known[rec] = PipelineDescriptor(rec, recognizer=rec)
+            known.setdefault(rec, PipelineDescriptor(rec, recognizer=rec))
         return known
 
-    # ------------------------------------------------------------- config
-
-    def engine_config(self, engine_class) -> dict:
-        """
-        Config dict for an engine: [section] merged with the per-variant
-        [section.<variant>] override (docs/specs/model-parameters.md §3).
-        """
+    def engine_config(self, engine_class, overrides=None):
         section = engine_class.config_entry or engine_class.name
-        cache_key = section
-        if cache_key in self._engine_config_cache:
-            return dict(self._engine_config_cache[cache_key])
-
-        base = dict(config.get_engine(section))
-        variant_value = self._selected_variant(engine_class, base)
-        merged = base
-        if variant_value:
-            nested = config.get_engine(f'{section}.{variant_value}')
-            if nested:
-                merged = {**base, **nested}
-        self._engine_config_cache[cache_key] = merged
-        return dict(merged)
+        # Model sections contain loading/inference parameters, never text/image processing.
+        base = {key: value for key, value in self.config.get_engine(section).items() if key not in LAYERABLE_DEFAULTS}
+        selection = {**base, **(overrides or {})}
+        variant = self._selected_variant(engine_class, selection)
+        if variant:
+            base.update({key: value for key, value in self.config.get_engine(f'{section}.{variant}').items()
+                         if key not in LAYERABLE_DEFAULTS})
+        base.update(overrides or {})
+        return base
 
     @staticmethod
-    def _selected_variant(engine_class, base_config) -> Optional[str]:
-        """Effective value of the primary variant/size param from the schema + base section."""
-        schema = getattr(engine_class, 'PARAMS', None) or []
-        primary = None
-        for param in schema:
-            if param.name in ('variant', 'size'):
-                primary = param
-                break
-        if primary is None:
+    def _selected_variant(engine_class, base_config):
+        schema = {param.name: param for param in getattr(engine_class, 'PARAMS', [])}
+        name = 'size' if 'size' in schema else 'variant'
+        if name not in schema:
             return None
-        value = base_config.get(primary.name)
-        if value is None:
-            value = primary.default
-        if isinstance(value, str) and value:
-            return value
-        return None
+        return base_config.get(name, schema[name].default)
 
-    # ------------------------------------------------------------- build
+    def build(self, descriptor, log_loading=True, *, language=None):
+        classes = descriptor.engine_classes()
+        parameters = {role: self.engine_config(cls, descriptor.parameters.get(role)) for role, cls in classes.items()}
+        return build_pipeline(descriptor.detector, descriptor.recognizer, descriptor.unified,
+                              region_detector_name=descriptor.region_detector,
+                              language=language,
+                              log_loading=log_loading, pipeline_settings={**descriptor.settings, **self.config.processing_overrides()},
+                              pipeline_name=descriptor.name, model_parameters=parameters)
 
-    def _config_getter(self):
-        def getter(section):
-            return config.get_engine(section)
-        return getter
-
-    def build(self, descriptor: PipelineDescriptor, log_loading: bool = True) -> Optional[OcrPipeline]:
-        def engine_config_getter(section):
-            # section may be an engine class' config_entry or name; prefer
-            # class-aware resolution via the registry
-            for table in (AVAILABLE_UNIFIED, AVAILABLE_DETECTORS, AVAILABLE_RECOGNIZERS):
-                for cls in table.values():
-                    if (cls.config_entry or cls.name) == section:
-                        return self.engine_config(cls)
-            return config.get_engine(section)
-
-        return build_pipeline(
-            descriptor.detector, descriptor.recognizer, descriptor.unified,
-            engine_config_getter, log_loading=log_loading,
-            global_settings=self.global_settings,
-            pipeline_settings=descriptor.settings,
-            pipeline_name=descriptor.name if descriptor.named else '',
-            region_detector_name=descriptor.region_detector,
-        )
-
-    # ------------------------------------------------------------- lifecycle
-
-    def get(self, name: str, log_loading: bool = True) -> Optional[OcrPipeline]:
-        """Return a loaded pipeline, building it lazily when needed."""
+    def get(self, name, log_loading=True, *, language=None):
+        name = name.strip().lower()
         with self._lock:
-            pipeline = self._loaded.get(name)
-            if pipeline is not None:
-                self._lru[name] = time.monotonic()
-                return pipeline
-        descriptor = self.resolve(name)
-        if descriptor is None:
-            logger.warning(f'Unknown pipeline "{name}"')
-            return None
-        pipeline = self.build(descriptor, log_loading=log_loading)
-        if pipeline is None or not pipeline.available:
-            return None
-        with self._lock:
-            self._loaded[name] = pipeline
-            self._lru[name] = time.monotonic()
-            self._evict_locked()
-        return pipeline
+            key = f'{name}@{language}' if language is not None else name
+            existing = self._loaded.get(name)
+            if existing is not None and (language is None or existing.settings.language == language):
+                key = name
+            if key in self._loaded:
+                self._lru[key] = time.monotonic()
+                return self._loaded[key]
+            try:
+                descriptor = self.resolve(name)
+                if descriptor is None:
+                    raise ValueError(f'Unknown pipeline: {name}')
+                pipeline = self.build(descriptor, log_loading, language=language)
+                if not pipeline.available:
+                    raise RuntimeError('One or more engines could not initialize; check their dependency and model-asset messages')
+            except Exception as error:
+                self.errors[key] = str(error)
+                logger.warning(f'Cannot load pipeline {key}: {error}')
+                return None
+            self.errors.pop(key, None)
+            self._loaded[key] = pipeline
+            self._lru[key] = time.monotonic()
+            self._evict_locked(exclude=key)
+            return pipeline
 
-    def _evict_locked(self):
-        cap = config.get_general('pipeline_cache_max') or 0
+    def _evict_locked(self, exclude=None):
+        from .state import state
+        cap = self.config.get_general('pipeline_cache_max') or 0
         if cap <= 0:
             return
-        lazy = [name for name in self._loaded if name not in self._preloaded_names]
-        while len(lazy) > cap:
-            victim = min(lazy, key=lambda n: self._lru.get(n, 0))
-            pipeline = self._loaded.get(victim)
-            if pipeline is getattr(_state(), 'engine_instances', [None])[getattr(_state(), 'engine_index', 0)] \
-                    if getattr(_state(), 'engine_instances', None) else False:
-                break  # never evict the active pipeline
-            logger.info(f'Evicting lazily loaded pipeline "{victim}" (pipeline_cache_max={cap})')
-            for engine in (pipeline.detector, pipeline.recognizer, pipeline.unified):
-                unload = getattr(engine, 'unload', None)
-                if callable(unload):
-                    try:
-                        unload()
-                    except Exception:
-                        pass
-            self._loaded.pop(victim, None)
+        active = state.engine_instances[state.engine_index] if state.engine_instances else None
+        candidates = [name for name, pipeline in self._loaded.items()
+                      if name not in self._preloaded_names and name != exclude and pipeline is not active]
+        while sum(name not in self._preloaded_names for name in self._loaded) > cap and candidates:
+            victim = min(candidates, key=lambda name: self._lru[name])
+            candidates.remove(victim)
+            self._loaded.pop(victim)
             self._lru.pop(victim, None)
-            lazy.remove(victim)
 
-    def preload_names(self) -> List[str]:
-        """
-        Names to load at launch: the engines= list, or preload-flagged
-        sections, or the default set (docs/specs/pipeline-management.md §2).
-        """
-        engines_setting = config.get_general('engines') or []
-        entries: List[str] = []
-        if isinstance(engines_setting, str):
-            entries = [e.strip() for e in engines_setting.split(',') if e.strip()]
-        elif isinstance(engines_setting, list):
-            entries = [str(e).strip() for e in engines_setting if str(e).strip()]
+    def _default_set(self):
+        return ['ppocr_v6_det+ppocr_v6_rec']
 
-        if entries:
-            return entries
-
+    def preload_names(self):
+        names = self.config.get_general('engines') or []
+        if isinstance(names, str):
+            names = [name.strip() for name in names.split(',') if name.strip()]
+        if names:
+            return names
         flagged = [name for name, section in self.pipeline_sections().items()
-                   if section.get('preload')]
-        if flagged:
-            return sorted(flagged)
+                   if str(section.get('preload', False)).lower() in ('true', '1', 'yes')]
+        return flagged or self._default_set()
 
-        return self._default_set()
-
-    def _default_set(self) -> List[str]:
-        """Default preload set: the canonical local pair + unified engines whose deps are importable."""
-        from .engines.backends import backend_available
-        entries = ['ctd+manga_ocr']
-        for name, cls in sorted(AVAILABLE_UNIFIED.items()):
-            try:
-                if name == 'screenai':
-                    continue  # triggers a large download at load; opt-in only
-                deps_ok = True
-                requirements = getattr(cls, 'requirements', [])
-                for req in requirements:
-                    root = req.split(';')[0].strip()
-                    if ' or ' in root:
-                        root = root.split(' or ')[0].strip()
-                    module = root.replace('-', '_').replace(' ', '_').split('>=')[0].split('==')[0].split('<')[0].strip()
-                    primary = {'google_cloud_vision': 'google.cloud.vision', 'onnxruntime': 'onnxruntime'}.get(module, module)
-                    try:
-                        __import__(primary)
-                    except ImportError:
-                        deps_ok = False
-                        break
-                if not cls.supports_current_platform():
-                    deps_ok = False
-                if deps_ok:
-                    entries.append(name)
-            except Exception:
-                continue
-        return entries
-
-    def preload(self, overrides: Optional[List[str]] = None) -> List[OcrPipeline]:
-        """Load launch pipelines; `overrides` replaces the engines= list."""
+    def preload(self, overrides=None):
         names = overrides if overrides is not None else self.preload_names()
-        pipelines = []
+        self._preloaded_names.update(name.strip().lower() for name in names)
+        result = []
         for name in names:
-            pipeline = self.get(name)
-            if pipeline is not None:
-                pipelines.append(pipeline)
-                self._preloaded_names.append(name)
-            else:
-                logger.warning(f'Pipeline "{name}" is not available')
-        return pipelines
+            try:
+                pipeline = self.get(name)
+                if pipeline is not None:
+                    result.append(pipeline)
+            except (ValueError, ImportError, OSError, RuntimeError) as error:
+                logger.warning(f'Cannot load pipeline {name}: {error}')
+        return result
 
-    def loaded(self) -> Dict[str, OcrPipeline]:
+    def loaded(self):
         with self._lock:
             return dict(self._loaded)
-
-
-def _state():
-    from .state import state
-    return state

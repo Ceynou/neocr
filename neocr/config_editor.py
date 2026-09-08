@@ -7,11 +7,12 @@ import time
 import importlib.resources
 
 from .engines.registry import AVAILABLE_DETECTORS, AVAILABLE_RECOGNIZERS, AVAILABLE_UNIFIED, get_engine_class
-from .pipeline.base import params_schema
+from .pipeline.base import params_schema, parameter_defaults
 from .pipeline.pipeline import OcrPipeline
 from .pipeline.settings import LAYERABLE_DEFAULTS
+from .ui_helpers import Tooltip, tooltip_tree
 from .pipeline_manager import PipelineManager
-from .config import Config
+from .config import Config, remove_global_processing
 
 if sys.platform == 'win32':
     import ctypes
@@ -38,6 +39,11 @@ _CAPABILITY_FLAGS = (
     ('classes', 'classes'),
     ('detection_confidence', 'detection confidence'),
     ('recognition_confidence', 'recognition confidence'),
+    ('regions', 'text regions'),
+    ('region_bounding_boxes', 'region boxes'),
+    ('polygons', 'polygons'),
+    ('reading_order', 'native reading order'),
+    ('orientation', 'native direction evidence'),
 )
 
 
@@ -202,9 +208,9 @@ class HotkeyRecorder:
 
 
 class ConfigGUI:
-    def __init__(self, root):
+    def __init__(self, root, config_path=None):
         self.root = root
-        self.config_path = Config.config_path
+        self.config_path = str(config_path or Config.config_path)
         self.is_bundled = getattr(sys, 'frozen', False)
 
         self._setup_window()
@@ -216,8 +222,8 @@ class ConfigGUI:
         self.tab_scrollable_frames = {}
         self.tab_scrollbars = {}
 
-        self.config = configparser.ConfigParser()
-        self.pipeline_manager = PipelineManager()
+        self.config = configparser.ConfigParser(interpolation=None)
+        self.pipeline_manager = PipelineManager(configuration=Config(config_path=self.config_path))
         self.pipeline_sections_data = {}
         self.pipeline_rows = {}
 
@@ -248,7 +254,7 @@ class ConfigGUI:
         y = screen_height // 2 - height // 2
 
         self.root.geometry(f'{width}x{height}+{x}+{y}')
-        self.root.resizable(False, False)
+        self.root.resizable(True, True)
 
     def _initialize_styles(self):
         style = ttk.Style()
@@ -276,8 +282,6 @@ class ConfigGUI:
                 ('tray_icon', 'bool', 'Show an OS tray icon to change the engine, pause/unpause,\nchange the screen capture area selection, take a screenshot\nand launch this configuration'),
                 ('show_log_at_startup', 'bool', 'Show the log viewer window when neocr starts'),
                 ('auto_pause', 'float', 'Automatically pause after X seconds of inactivity (0 to disable)'),
-                ('language', 'dropdown', 'Language code, used for some engines and to cleanup screen capture text', ['ja', 'en', 'zh', 'ko', 'ar', 'ru', 'el', 'he', 'th']),
-                ('output_format', 'dropdown', 'Output format', ['text', 'json']),
                 ('verbosity', 'int', 'Terminal/log window verbosity level:\n-2: show everything\n-1: only timestamps\n0: only errors\nGreater than 0: maximum amount of characters'),
             ],
             'Pipelines': [],
@@ -288,7 +292,6 @@ class ConfigGUI:
                 ('screen_capture_delay_seconds', 'float', 'Capture every X seconds (-1 to disable continuous capture)'),
                 ('screen_capture_frame_stabilization', 'float', 'Wait X seconds until text is stable:\n-1: wait for two frames\n0: disable (faster, only works when text is shown all at once)'),
                 ('screen_capture_line_recovery', 'bool', 'Try to recover lines missed by frame stabilization (can increase glitches)'),
-                ('screen_capture_regex_filter', 'str', 'Regex filter for unwanted text'),
                 ('screen_capture_wayland_persistence', 'bool', 'On Wayland, persist the session when neocr is restarted (ignored on other platforms)'),
             ],
             'OBS': [
@@ -304,17 +307,9 @@ class ConfigGUI:
                 ('screen_capture_combo', 'str', 'Capture hotkey'),
                 ('coordinate_selector_combo', 'str', 'Screen capture area selection hotkey'),
             ],
-            'Processing': [
-                ('join_lines', 'bool', 'Join lines without separators'),
-                ('join_paragraphs', 'bool', 'Join paragraphs without separators'),
-                ('line_separator', 'str', 'Custom line separator (supports special characters like \\n for a newline)'),
-                ('paragraph_separator', 'str', 'Custom paragraph separator (supports special characters like \\n for a newline)'),
-                ('reorder_text', 'bool', 'Regroup and reorder text. If disabled, text is shown as-is from the OCR engine'),
-                ('furigana_filter', 'bool', 'Filter out furigana lines for Japanese if reorder_text is enabled'),
-                ('merge_close_paragraphs', 'bool', 'If reorder_text is enabled, merge paragraphs that are close to each other in\nthe reading direction. Can be useful if there are gaps in the middle of lines,\nbut cause glitches in others'),
-                ('support_center_aligned_text', 'bool', 'If reorder_text is enabled, support horizontal text that is center-aligned')
-            ],
             'Advanced': [
+                ('allow_model_downloads', 'bool', 'Allow downloading missing model assets. Off by default; enabling may transfer large files. Cached models remain usable offline.'),
+                ('pipeline_cache_max', 'int', 'Maximum lazily loaded pipelines to retain (0 = no cap). Preloaded pipelines are not evicted.'),
                 ('screen_capture_old_macos_api', 'bool', 'Use old macOS window screen capture API (faster, recommended for now)'),
                 ('wayland_use_wlclipboard', 'bool', 'Use wl-clipboard on Wayland instead of the built-in clipboard code.\nUses more resources and steals focus. Only needed on e.g. GNOME'),
             ]
@@ -438,8 +433,12 @@ class ConfigGUI:
         button_frame = ttk.Frame(parent)
         button_frame.grid(row=2, column=0, columnspan=2)
 
-        ttk.Button(button_frame, text='Save', command=self.save_config).pack(side=tk.LEFT, padx=5)
-        ttk.Button(button_frame, text='Reset to Defaults', command=self.reset_to_defaults).pack(side=tk.LEFT, padx=5)
+        save = ttk.Button(button_frame, text='Save', command=self.save_config)
+        save.pack(side=tk.LEFT, padx=5)
+        Tooltip(save, 'Write this configuration. Back up the existing file before removing obsolete global processing settings.')
+        reset = ttk.Button(button_frame, text='Reset to Defaults', command=self.reset_to_defaults)
+        reset.pack(side=tk.LEFT, padx=5)
+        Tooltip(reset, 'Reset application controls in the editor. Save is still required to write the file.')
 
     def _configure_grid_weights(self, main_frame):
         self.root.columnconfigure(0, weight=1)
@@ -485,6 +484,7 @@ class ConfigGUI:
             var.trace_add('write', lambda *_: self._update_general_state())
 
         self._add_option_buttons(input_frame, option, var, widget, category)
+        tooltip_tree(frame, help_text)
 
         frame.columnconfigure(1, weight=1)
         input_frame.columnconfigure(0, weight=1)
@@ -601,6 +601,7 @@ class ConfigGUI:
 
         frame.columnconfigure(1, weight=1)
         input_frame.columnconfigure(0, weight=1)
+        tooltip_tree(frame, help_text)
 
         return row + 1
 
@@ -618,6 +619,7 @@ class ConfigGUI:
         engines_var = tk.StringVar()
         engines_entry = ttk.Entry(engines_input, textvariable=engines_var)
         engines_entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        Tooltip(engines_entry, 'Comma-separated pipeline names loaded at startup. Empty uses per-pipeline preload flags. Models are otherwise loaded on first use.')
         self.widgets['engines'] = {
             'var': engines_var,
             'widget': engines_entry,
@@ -634,6 +636,7 @@ class ConfigGUI:
         self.pipeline_filter_var = tk.StringVar(value='')
         filter_entry = ttk.Entry(filter_frame, textvariable=self.pipeline_filter_var, width=25)
         filter_entry.pack(side=tk.LEFT, padx=(5, 8))
+        Tooltip(filter_entry, 'Find a named pipeline or reveal a detector/recognizer pair. No model weights are loaded by this list.')
         ttk.Label(filter_frame, text='(empty: named pipelines + unified engines; type a substring to reveal matching pairs)',
                   style='Help.TLabel').pack(side=tk.LEFT)
 
@@ -657,6 +660,7 @@ class ConfigGUI:
         self.pipeline_tree.grid(row=0, column=0, sticky=(tk.W, tk.E, tk.N, tk.S))
         list_scrollbar.grid(row=0, column=1, sticky=(tk.N, tk.S), padx=(5, 0))
         self.pipeline_tree.bind('<<TreeviewSelect>>', self._on_pipeline_select)
+        Tooltip(self.pipeline_tree, 'Select a pipeline to inspect native capabilities. Edit changes only that pipeline; invalid or removed model references are shown without substitution.')
 
         button_frame = ttk.Frame(list_frame)
         button_frame.grid(row=1, column=0, columnspan=2, sticky=tk.W, pady=(5, 0))
@@ -668,6 +672,8 @@ class ConfigGUI:
         }
         for button in self.pipeline_buttons.values():
             button.pack(side=tk.LEFT, padx=(0, 5))
+        for action, button in self.pipeline_buttons.items():
+            Tooltip(button, f'{action.capitalize()} the selected pipeline configuration. Processing is configured only in pipeline dialogs.')
 
         capabilities_frame = ttk.LabelFrame(parent, text='Capabilities', padding=5)
         capabilities_frame.grid(row=3, column=0, sticky=(tk.W, tk.E), padx=5, pady=5)
@@ -677,6 +683,7 @@ class ConfigGUI:
                                           state='disabled', background=caps_background,
                                           relief='flat')
         self.pipeline_caps_text.grid(row=0, column=0, sticky=(tk.W, tk.E))
+        Tooltip(self.pipeline_caps_text, 'Capabilities describe native model outputs. Inferred grouping and direction are identified separately; region boxes are not detected line boxes.')
 
         params_frame = ttk.LabelFrame(parent, text='Engine parameters', padding=5)
         params_frame.grid(row=4, column=0, sticky=(tk.W, tk.E, tk.N, tk.S), padx=5, pady=(0, 5))
@@ -696,6 +703,7 @@ class ConfigGUI:
                                          command=self.pipeline_params_tree.yview)
         self.pipeline_params_tree.configure(yscrollcommand=params_scrollbar.set)
         self.pipeline_params_tree.grid(row=0, column=0, sticky=(tk.W, tk.E, tk.N, tk.S))
+        Tooltip(self.pipeline_params_tree, 'Model parameter defaults and their constraints. Use Edit to customize the selected pipeline. Parameters that are not supported by its backend will be rejected.')
         params_scrollbar.grid(row=0, column=1, sticky=(tk.N, tk.S), padx=(5, 0))
         self.pipeline_params_buttons = ttk.Frame(params_frame)
         self.pipeline_params_buttons.grid(row=1, column=0, columnspan=2, sticky=tk.W, pady=(5, 0))
@@ -711,7 +719,10 @@ class ConfigGUI:
 
         rows = []
         for name, section in self.pipeline_sections_data.items():
-            descriptor = self.pipeline_manager.parse_section(name, section)
+            try:
+                descriptor = self.pipeline_manager.parse_section(name, section)
+            except ValueError:
+                descriptor = None
             rows.append((name, descriptor))
 
         filter_text = self.pipeline_filter_var.get().strip().lower()
@@ -761,7 +772,8 @@ class ConfigGUI:
     def _update_pipeline_buttons(self):
         selection = self.pipeline_tree.selection()
         named = bool(selection) and selection[0] in self.pipeline_sections_data
-        for key in ('edit', 'delete', 'duplicate'):
+        self.pipeline_buttons['edit'].state(['!disabled'] if selection else ['disabled'])
+        for key in ('delete', 'duplicate'):
             self.pipeline_buttons[key].state(['!disabled'] if named else ['disabled'])
 
     def _selected_pipeline_name(self):
@@ -777,6 +789,9 @@ class ConfigGUI:
         name = self._selected_pipeline_name()
         if name:
             self._open_pipeline_dialog(name)
+        elif self.pipeline_tree.selection():
+            from .pipeline_editor import PipelineDialog
+            PipelineDialog(self, descriptor=self.pipeline_rows[self.pipeline_tree.selection()[0]])
 
     def _delete_pipeline(self):
         name = self._selected_pipeline_name()
@@ -804,158 +819,8 @@ class ConfigGUI:
         self._update_pipeline_panels()
 
     def _open_pipeline_dialog(self, edit_name=None):
-        section = dict(self.pipeline_sections_data.get(edit_name, {})) if edit_name else {}
-
-        dialog = tk.Toplevel(self.root)
-        dialog.title('Edit pipeline' if edit_name else 'Add pipeline')
-        dialog.transient(self.root)
-        dialog.resizable(False, False)
-        dialog.geometry(f'+{self.root.winfo_rootx() + 60}+{self.root.winfo_rooty() + 40}')
-
-        body = ttk.Frame(dialog, padding=10)
-        body.pack(fill=tk.BOTH, expand=True)
-        body.columnconfigure(1, weight=1)
-
-        row = 0
-        ttk.Label(body, text='name:').grid(row=row, column=0, sticky=tk.W, pady=2, padx=(0, 10))
-        if edit_name:
-            ttk.Label(body, text=edit_name).grid(row=row, column=1, sticky=tk.W, pady=2)
-            name_var = None
-        else:
-            name_var = tk.StringVar()
-            ttk.Entry(body, textvariable=name_var).grid(row=row, column=1, sticky=(tk.W, tk.E), pady=2)
-        row += 1
-
-        def add_combobox(label, values, current):
-            nonlocal row
-            ttk.Label(body, text=label).grid(row=row, column=0, sticky=tk.W, pady=2, padx=(0, 10))
-            var = tk.StringVar(value=current)
-            combobox = ttk.Combobox(body, textvariable=var, values=[''] + values, state='readonly')
-            combobox.grid(row=row, column=1, sticky=(tk.W, tk.E), pady=2)
-            row += 1
-            return var, combobox
-
-        unified_var, unified_combobox = add_combobox('unified:', self.unified_names, str(section.get('unified') or ''))
-        region_var, region_combobox = add_combobox('region_detector:', self.region_detector_names, str(section.get('region_detector') or ''))
-        detector_var, detector_combobox = add_combobox('detector:', self.detector_names, str(section.get('detector') or ''))
-        recognizer_var, recognizer_combobox = add_combobox('recognizer:', self.recognizer_names, str(section.get('recognizer') or ''))
-
-        def refresh_exclusion():
-            unified_set = bool(unified_var.get())
-            if unified_set:
-                region_var.set('')
-                detector_var.set('')
-                recognizer_var.set('')
-            others_set = bool(region_var.get() or detector_var.get() or recognizer_var.get())
-            if others_set:
-                unified_var.set('')
-            for combobox in (region_combobox, detector_combobox, recognizer_combobox):
-                combobox.state(['disabled'] if unified_set else ['!disabled'])
-            unified_combobox.state(['disabled'] if others_set else ['!disabled'])
-
-        for var in (unified_var, region_var, detector_var, recognizer_var):
-            var.trace_add('write', lambda *_: refresh_exclusion())
-        refresh_exclusion()
-
-        preload_var = tk.BooleanVar(value=self._as_bool(section.get('preload', False)))
-        ttk.Checkbutton(body, text='preload', variable=preload_var).grid(row=row, column=0, sticky=tk.W, pady=2)
-        row += 1
-
-        ttk.Separator(body, orient='horizontal').grid(row=row, column=0, columnspan=2,
-                                                      sticky=(tk.W, tk.E), pady=(8, 4))
-        row += 1
-        ttk.Label(body, text='Setting overrides (values equal to the defaults are not written to the file):',
-                  style='Help.TLabel').grid(row=row, column=0, columnspan=2, sticky=tk.W)
-        row += 1
-
-        overrides_frame = ttk.Frame(body)
-        overrides_frame.grid(row=row, column=0, columnspan=2, sticky=(tk.W, tk.E), pady=(4, 0))
-        override_vars = {}
-        for index, (key, default) in enumerate(LAYERABLE_DEFAULTS.items()):
-            cell = ttk.Frame(overrides_frame, padding=2)
-            cell.grid(row=index // 2, column=index % 2, sticky=(tk.W, tk.E), padx=4)
-            if isinstance(default, bool):
-                var = tk.BooleanVar(value=self._as_bool(section[key]) if key in section else bool(default))
-                ttk.Checkbutton(cell, text=key, variable=var).pack(side=tk.TOP, anchor=tk.W)
-                override_vars[key] = ('bool', var, bool(default))
-            else:
-                ttk.Label(cell, text=f'{key}:').pack(side=tk.TOP, anchor=tk.W)
-                var = tk.StringVar(value=str(section[key]) if key in section else str(default))
-                ttk.Entry(cell, textvariable=var, width=18).pack(side=tk.TOP, fill=tk.X)
-                override_vars[key] = ('entry', var, default)
-
-        def close():
-            dialog.destroy()
-
-        def on_ok():
-            name = name_var.get().strip().lower() if name_var is not None else edit_name
-            if not _NAME_RE.match(name):
-                messagebox.showerror('Invalid name', 'Pipeline names must match [a-z0-9_]+', parent=dialog)
-                return
-            if name != edit_name and name in self.pipeline_sections_data:
-                messagebox.showerror('Duplicate name', f'A pipeline named "{name}" already exists', parent=dialog)
-                return
-
-            unified = unified_var.get()
-            region_detector = region_var.get()
-            detector = detector_var.get()
-            recognizer = recognizer_var.get()
-
-            if not unified and not recognizer:
-                messagebox.showerror('Invalid pipeline', 'A pipeline needs a unified engine or a recognizer', parent=dialog)
-                return
-            if region_detector and not detector:
-                messagebox.showerror('Invalid pipeline', 'region_detector requires a line detector', parent=dialog)
-                return
-            if region_detector and detector:
-                detector_class = AVAILABLE_DETECTORS.get(detector)
-                if detector_class is not None and getattr(detector_class, 'detection_granularity', 'line') == 'region':
-                    messagebox.showerror('Invalid pipeline', f'{detector} is a region-level detector and cannot serve as the line detector in a cascade', parent=dialog)
-                    return
-
-            new_section = {}
-            if unified:
-                new_section['unified'] = unified
-            else:
-                if region_detector:
-                    new_section['region_detector'] = region_detector
-                if detector:
-                    new_section['detector'] = detector
-                new_section['recognizer'] = recognizer
-            if preload_var.get():
-                new_section['preload'] = 'true'
-            for key, (kind, var, default) in override_vars.items():
-                if kind == 'bool':
-                    if var.get() != default:
-                        new_section[key] = 'true' if var.get() else 'false'
-                else:
-                    text = var.get().strip()
-                    if text and text != str(default):
-                        new_section[key] = text
-
-            if self.pipeline_manager.parse_section(name, new_section) is None:
-                messagebox.showerror('Invalid pipeline', 'The resulting [pipeline.%s] section would be invalid' % name, parent=dialog)
-                return
-
-            if edit_name is not None and edit_name != name:
-                self.pipeline_sections_data = {
-                    (name if key == edit_name else key): (new_section if key == edit_name else value)
-                    for key, value in self.pipeline_sections_data.items()
-                }
-            else:
-                self.pipeline_sections_data[name] = new_section
-
-            self._refresh_pipeline_list()
-            if self.pipeline_tree.exists(name):
-                self.pipeline_tree.selection_set(name)
-                self.pipeline_tree.see(name)
-            self._update_pipeline_panels()
-            close()
-
-        button_frame = ttk.Frame(body)
-        button_frame.grid(row=row + 1, column=0, columnspan=2, sticky=tk.E, pady=(10, 0))
-        ttk.Button(button_frame, text='OK', command=on_ok).pack(side=tk.RIGHT, padx=(5, 0))
-        ttk.Button(button_frame, text='Cancel', command=close).pack(side=tk.RIGHT)
+        from .pipeline_editor import PipelineDialog
+        self.pipeline_dialog = PipelineDialog(self, edit_name)
 
     def _current_preload_names(self):
         engines_widget = self.widgets.get('engines')
@@ -1027,7 +892,8 @@ class ConfigGUI:
 
     def _pipeline_languages(self, descriptor):
         engines = self._descriptor_engines(descriptor)
-        return self._intersect_languages([engine_class.languages for _, _, engine_class in engines])
+        return self._intersect_languages([engine_class.languages for role, _, engine_class in engines
+                                          if role in ('recognizer', 'unified')])
 
     @staticmethod
     def _intersect_languages(language_lists):
@@ -1059,6 +925,13 @@ class ConfigGUI:
                 lines.append('  ' + ' | '.join(flags[index:index + 3]))
             lines.append(f'languages: {languages}')
             lines.append(f'{"local" if local else "remote"} | threading support: {"yes" if threading else "no"}')
+            if capabilities.inferred:
+                lines.append('Inferred, not native: ' + ', '.join(capabilities.inferred))
+            if capabilities.class_labels:
+                lines.append('Class labels: ' + ', '.join(capabilities.class_labels))
+            for role, _, engine in self._descriptor_engines(descriptor):
+                evidence = getattr(engine, 'capability_evidence', {})
+                lines.append(f'{role}: {evidence.get("notes", "Documentation not verified")}' )
         else:
             lines.append('Composition incomplete (no unified engine and no recognizer); per-engine capabilities:')
             engines = self._descriptor_engines(descriptor)
@@ -1092,6 +965,8 @@ class ConfigGUI:
 
         for role, engine_name, engine_class in self._descriptor_engines(descriptor):
             schema = params_schema(engine_class)
+            selection = self.pipeline_manager.engine_config(engine_class, descriptor.parameters.get(role.replace(' ', '_')))
+            defaults = parameter_defaults(engine_class, selection)
             if not schema:
                 self.pipeline_params_tree.insert('', 'end', values=(
                     engine_name, '(no parameters)', '', '', '', role))
@@ -1106,162 +981,11 @@ class ConfigGUI:
                     constraints = ''
                 self.pipeline_params_tree.insert('', 'end', values=(
                     engine_name, param.name, param.type.__name__,
-                    '' if param.default is None else str(param.default),
+                    '' if defaults[param.name] is None else str(defaults[param.name]),
                     constraints, param.help or ''))
-            if engine_class.config_entry is not None:
-                kind = 'unified' if role == 'unified' else ('detector' if role in ('detector', 'region detector') else 'recognizer')
-                ttk.Button(self.pipeline_params_buttons, text=f'Edit {engine_name}...',
-                           command=lambda n=engine_name, k=kind: self._open_engine_params_dialog(n, k)
-                           ).pack(side=tk.LEFT, padx=(0, 5))
-
-    def _open_engine_params_dialog(self, engine_name, kind):
-        engine_class = get_engine_class(engine_name, kind)
-        if engine_class is None:
-            return
-        section_name = engine_class.config_entry or engine_class.name
-        schema = params_schema(engine_class)
-
-        variant_choices = []
-        for param in schema:
-            if param.name in ('size', 'variant') and param.choices is not None:
-                variant_choices = list(param.choices.values)
-                break
-
-        dialog = tk.Toplevel(self.root)
-        dialog.title(f'{engine_name} parameters')
-        dialog.transient(self.root)
-        dialog.resizable(False, False)
-        dialog.geometry(f'+{self.root.winfo_rootx() + 60}+{self.root.winfo_rooty() + 40}')
-
-        body = ttk.Frame(dialog, padding=10)
-        body.pack(fill=tk.BOTH, expand=True)
-        body.columnconfigure(1, weight=1)
-
-        ttk.Label(body, text=f'Engine section: [{section_name}]').grid(
-            row=0, column=0, columnspan=2, sticky=tk.W, pady=(0, 4))
-
-        row = 1
-        variant_var = None
-        if variant_choices:
-            ttk.Label(body, text='Edit values for:').grid(row=row, column=0, sticky=tk.W, pady=2, padx=(0, 10))
-            variant_var = tk.StringVar(value='(base)')
-            variant_combobox = ttk.Combobox(body, textvariable=variant_var,
-                                            values=['(base)'] + variant_choices, state='readonly')
-            variant_combobox.grid(row=row, column=1, sticky=(tk.W, tk.E), pady=2)
-            row += 1
-            ttk.Label(body, text='"(base)" edits [%s]; a variant edits [(%s).<variant>] storing only values\nthat differ from the base section. Only non-default values are written.'
-                      % (section_name, section_name), style='Help.TLabel').grid(
-                row=row, column=0, columnspan=2, sticky=tk.W, pady=(0, 6))
-            row += 1
-
-        form_container = ttk.Frame(body)
-        form_container.grid(row=row, column=0, columnspan=2, sticky=(tk.W, tk.E))
-        form_container.columnconfigure(1, weight=1)
-        row += 1
-
-        param_vars = {}
-
-        def current_variant():
-            return variant_var.get() if variant_var is not None else '(base)'
-
-        def rebuild_form():
-            for widget in form_container.winfo_children():
-                widget.destroy()
-            param_vars.clear()
-            variant = current_variant()
-            extra = None if variant == '(base)' else f'{section_name}.{variant}'
-            effective = self._effective_engine_values(engine_class, section_name, extra)
-            for index, param in enumerate(schema):
-                ttk.Label(form_container, text=f'{param.name}:').grid(
-                    row=index, column=0, sticky=tk.W, pady=1, padx=(0, 10))
-                value = effective.get(param.name, param.default)
-                if param.type is bool:
-                    var = tk.BooleanVar(value=bool(value))
-                    widget = ttk.Checkbutton(form_container, variable=var)
-                elif param.choices is not None:
-                    var = tk.StringVar(value=str(value if value is not None else ''))
-                    widget = ttk.Combobox(form_container, textvariable=var,
-                                          values=list(param.choices.values), state='readonly')
-                elif param.type in (int, float):
-                    var = tk.StringVar(value=str(value if value is not None else ''))
-                    lower = param.min if param.min is not None else 0
-                    upper = param.max if param.max is not None else (2 ** 31 - 1)
-                    increment = 1 if param.type is int else 0.05
-                    widget = ttk.Spinbox(form_container, textvariable=var,
-                                         from_=lower, to=upper, increment=increment, width=12)
-                else:
-                    var = tk.StringVar(value=str(value if value is not None else ''))
-                    widget = ttk.Entry(form_container, textvariable=var, width=20)
-                widget.grid(row=index, column=1, sticky=tk.W, pady=1)
-                if param.help:
-                    ttk.Label(form_container, text=param.help, style='Help.TLabel').grid(
-                        row=index, column=2, sticky=tk.W, padx=(10, 0))
-                param_vars[param.name] = var
-
-        if variant_var is not None:
-            variant_var.trace_add('write', lambda *_: rebuild_form())
-        rebuild_form()
-
-        def close():
-            dialog.destroy()
-
-        def on_save():
-            variant = current_variant()
-            if variant == '(base)':
-                reference = {param.name: param.default for param in schema}
-                target = section_name
-            else:
-                reference = self._effective_engine_values(engine_class, section_name)
-                target = f'{section_name}.{variant}'
-
-            values = {}
-            for param in schema:
-                var = param_vars[param.name]
-                if param.type is bool:
-                    value = bool(var.get())
-                elif param.choices is not None:
-                    value = param.coerce(var.get())
-                else:
-                    value = param.coerce(var.get())
-                if value != reference.get(param.name, param.default):
-                    values[param.name] = value
-
-            existing = self._read_config_section(target)
-            schema_names = {param.name for param in schema}
-            merged = {key: value for key, value in existing.items()
-                      if key.lower() not in schema_names}
-            merged.update({key: self._format_config_value(value) for key, value in values.items()})
-
-            if merged:
-                self.config[target] = merged
-            elif self.config.has_section(target):
-                self.config.remove_section(target)
-
-            self.status_var.set(f'Engine settings updated (Save writes [{target}] to disk)')
-            self._update_pipeline_panels()
-            close()
-
-        button_frame = ttk.Frame(body)
-        button_frame.grid(row=row, column=0, columnspan=2, sticky=tk.E, pady=(10, 0))
-        if schema:
-            ttk.Button(button_frame, text='Save', command=on_save).pack(side=tk.RIGHT, padx=(5, 0))
-        ttk.Button(button_frame, text='Close', command=close).pack(side=tk.RIGHT)
-        if not schema:
-            ttk.Label(body, text='This engine declares no parameters.',
-                      style='Help.TLabel').grid(row=row - 1, column=0, columnspan=2, sticky=tk.W)
-
-    def _effective_engine_values(self, engine_class, section_name, extra_section=None):
-        base = {key.lower(): value for key, value in self._read_config_section(section_name).items()}
-        if extra_section:
-            base.update({key.lower(): value for key, value in self._read_config_section(extra_section).items()})
-        values = {}
-        for param in params_schema(engine_class):
-            raw = base.get(param.name)
-            if raw is None or raw == '':
-                values[param.name] = param.default
-            else:
-                values[param.name] = param.validate(raw)
-        return values
+        edit = ttk.Button(self.pipeline_params_buttons, text='Edit Pipeline...', command=self._edit_pipeline)
+        edit.pack(side=tk.LEFT, padx=(0, 5))
+        Tooltip(edit, 'Edit model parameters and processing for this pipeline without changing other pipelines.')
 
     def _read_config_section(self, name):
         for section in self.config.sections():
@@ -1273,7 +997,7 @@ class ConfigGUI:
     def _format_config_value(value):
         if isinstance(value, bool):
             return 'true' if value else 'false'
-        text = str(value)
+        text = str(value).replace('\n', '\\n').replace('\r', '\\r')
         if any(char in text for char in [' ', '\\', '\t']):
             return f'"{text}"'
         return text
@@ -1410,7 +1134,7 @@ class ConfigGUI:
 
         if not os.path.exists(self.config_path):
             messagebox.showwarning('File Not Found', f'Config file not found at:\n{self.config_path}\nUsing defaults.')
-            self.config = configparser.ConfigParser()
+            self.config = configparser.ConfigParser(interpolation=None)
             self._load_pipeline_sections()
             self.status_var.set('Using default configuration')
             self._update_ui_state()
@@ -1418,7 +1142,7 @@ class ConfigGUI:
             return
 
         try:
-            self.config = configparser.ConfigParser()
+            self.config = configparser.ConfigParser(interpolation=None)
             self.config.read(self.config_path, encoding='utf-8')
 
             if 'general' in self.config:
@@ -1443,7 +1167,7 @@ class ConfigGUI:
                 name = section[len('pipeline.'):]
                 if _NAME_RE.match(name):
                     self.pipeline_sections_data[name] = {
-                        key.lower(): value for key, value in self.config[section].items()
+                        key.lower(): self._strip_quotes(value) for key, value in self.config[section].items()
                     }
 
     def _set_all_defaults(self, update_ui=True):
@@ -1583,7 +1307,8 @@ class ConfigGUI:
             if not os.path.exists(config_dir):
                 os.makedirs(config_dir)
 
-            config = configparser.ConfigParser()
+            from pathlib import Path
+            config = configparser.ConfigParser(interpolation=None)
             config['general'] = {}
 
             for option in self.widgets:
@@ -1596,7 +1321,13 @@ class ConfigGUI:
                 config[section] = dict(self.config[section])
 
             for name, section_data in self.pipeline_sections_data.items():
-                config[f'pipeline.{name}'] = {key: str(value) for key, value in section_data.items()}
+                config[f'pipeline.{name}'] = {key: self._format_config_value(value) for key, value in section_data.items()}
+
+            remove_global_processing(config)
+            path = Path(self.config_path)
+            backup = path.with_suffix(path.suffix + '.before-pipeline-processing.bak')
+            if path.exists() and not backup.exists():
+                backup.write_bytes(path.read_bytes())
 
             with open(self.config_path, 'w', encoding='utf-8') as f:
                 config.write(f)
@@ -1610,7 +1341,12 @@ class ConfigGUI:
         self._set_all_defaults(update_ui=True)
 
 
-def main():
+def main(config_path=None):
+    if config_path is None:
+        import argparse
+        parser = argparse.ArgumentParser(prog='neocr_config', description='Edit application and pipeline configuration.')
+        parser.add_argument('--config', help='Configuration file to edit; defaults to the user configuration.')
+        config_path = parser.parse_args().config
     if not editor_available:
         print('tkinter is not installed, unable to open editor')
         sys.exit(1)
@@ -1622,7 +1358,7 @@ def main():
     if sys.platform == 'win32':
         ctypes.windll.shcore.SetProcessDpiAwareness(2)
     root = tk.Tk()
-    app = ConfigGUI(root)
+    app = ConfigGUI(root, config_path=config_path)
     root.mainloop()
     root.update()
 

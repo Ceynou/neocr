@@ -2,7 +2,7 @@ import os
 import configparser
 import argparse
 import textwrap
-import urllib.request
+from pathlib import Path
 
 def str2bool(value):
     if value.lower() == 'true':
@@ -17,6 +17,7 @@ parser = argparse.ArgumentParser(prog='neocr', description=textwrap.dedent('''\
     It can read images copied to the system clipboard or placed in a directory, images sent via a websocket or a Unix domain socket, or directly capture a screen (or a portion of it) or a window.
     Recognized text can be either saved to system clipboard, written to a text/json file or sent via a websocket.
 '''))
+parser.add_argument('--config', default=argparse.SUPPRESS, help='Configuration file path (never downloaded automatically).')
 
 parser.add_argument('-r', '--read_from', type=str, default=argparse.SUPPRESS,
                     help='Where to read input images from. Can be either "clipboard", "websocket", "unixsocket" (on macOS/Linux), "screencapture", "obs", or a path to a directory.')
@@ -35,9 +36,9 @@ parser.add_argument('-el', '--engines', type=str, default=argparse.SUPPRESS,
 parser.add_argument('-es', '--engine_secondary', type=str, default=argparse.SUPPRESS,
                     help='Local OCR engine configuration to use for two-pass screen capture processing.')
 parser.add_argument('-cpm', '--crop_padding_mode', type=str, default=argparse.SUPPRESS,
-                    help='How detector boxes are padded before cropping: "contact" (default, dilate up to a cap stopping halfway to neighbouring boxes), "uniform" or "none".')
+                    help='Override pipeline crop padding: "contact", "uniform" or "none". Defaults follow the selected model recommendations.')
 parser.add_argument('-cpr', '--crop_padding_ratio', type=float, default=argparse.SUPPRESS,
-                    help='Padding ratio (fraction of the box short side) used with contact/uniform crop padding. Default 0.3.')
+                    help='Override the pipeline padding ratio (fraction of the box short side) for contact/uniform margins.')
 parser.add_argument('--pipeline', type=str, default=argparse.SUPPRESS,
                     help='Named pipeline to use (one-shot/preload); resolves [pipeline.<name>] sections, unified engines or detector+recognizer pairs.')
 parser.add_argument('--preload', type=str, default=argparse.SUPPRESS,
@@ -95,15 +96,15 @@ parser.add_argument('-ls', '--line_separator', type=str, default=argparse.SUPPRE
 parser.add_argument('-ps', '--paragraph_separator', type=str, default=argparse.SUPPRESS,
                     help='Custom paragraph separator to use. Supports Python escape characters like \\n for newlines.')
 parser.add_argument('-rt', '--reorder_text', type=str2bool, nargs='?', const=True, default=argparse.SUPPRESS,
-                    help='Regroup and reorder text instead of using paragraphs/order provided by the OCR engine.')
+                    help='Order genuine text lines within their existing blocks; retain region containers.')
 parser.add_argument('-f', '--furigana_filter', type=str2bool, nargs='?', const=True, default=argparse.SUPPRESS,
-                    help='Try to filter furigana lines for Japanese. Depends on reorder_text.')
+                    help='Hide Japanese ruby supported by text and nearby parent-line geometry; independent of line ordering.')
 parser.add_argument('-mp', '--merge_close_paragraphs', type=str2bool, nargs='?', const=True, default=argparse.SUPPRESS,
-                    help='If reorder_text is enabled, merge paragraphs that are close to each other in the reading direction. Can be useful if there are gaps in the middle of lines, but cause glitches in others.')
+                    help='Opt in to merging nearby blocks with compatible direction, alignment and known containers.')
 parser.add_argument('-ct', '--support_center_aligned_text', type=str2bool, nargs='?', const=True, default=argparse.SUPPRESS,
-                    help='If reorder_text is enabled, support horizontal text that is center-aligned.')
+                    help='Allow centered horizontal alignment when merging nearby blocks.')
 parser.add_argument('-of', '--output_format', type=str, default=argparse.SUPPRESS,
-                    help='The output format for OCR results. Can be "text" (default) or "json" (to include coordinates).')
+                    help='Override the pipeline output format: "json" (default, including layout) or "text".')
 parser.add_argument('-wp', '--websocket_port', type=int, default=argparse.SUPPRESS,
                     help='Websocket port to use if reading or writing to websocket.')
 parser.add_argument('-oh', '--obs-host', type=str, default=argparse.SUPPRESS,
@@ -137,8 +138,6 @@ class Config:
         'recognizer': '',
         'engines': [],
         'engine_secondary': '',
-        'crop_padding_mode': 'contact',
-        'crop_padding_ratio': 0.3,
         'pause_at_startup': False,
         'auto_pause' : 0,
         'delete_images': False,
@@ -161,22 +160,13 @@ class Config:
         'screen_capture_only_active_windows': True,
         'screen_capture_frame_stabilization': -1,
         'screen_capture_line_recovery': True,
-        'screen_capture_regex_filter': '',
         'screen_capture_wayland_persistence': False,
-        'join_lines': False,
-        'join_paragraphs': False,
-        'line_separator': ' ',
-        'paragraph_separator': ' ',
-        'reorder_text': True,
-        'furigana_filter': True,
-        'merge_close_paragraphs': True,
-        'support_center_aligned_text': False,
         'screen_capture_combo': '',
         'coordinate_selector_combo': '',
         'screen_capture_old_macos_api': True,
         'wayland_use_wlclipboard': False,
-        'language': 'ja',
-        'output_format': 'text',
+        'pipeline_cache_max': 0,
+        'allow_model_downloads': False,
         'verbosity': -2,
         'uwu': False
     }
@@ -201,34 +191,34 @@ class Config:
             value = value[1:-1]
         return value
 
-    def __init__(self):
-        args = parser.parse_args()
-        self.__provided_cli_args = vars(args)
-        config = configparser.ConfigParser()
-        res = config.read(self.config_path, encoding='utf-8')
+    def __init__(self, argv=(), config_path=None):
+        self.__provided_cli_args = vars(parser.parse_args(argv))
+        self.config_path = str(config_path or self.__provided_cli_args.get('config') or type(self).config_path)
+        self.reload()
 
-        if len(res) == 0:
-            try:
-                config_folder = os.path.join(os.path.expanduser('~'),'.config')
-                if not os.path.isdir(config_folder):
-                    os.makedirs(config_folder)
-                urllib.request.urlretrieve('https://github.com/AuroraWright/neocr/raw/master/neocr_config.ini', self.config_path)
-                self.downloaded_config = True
-            except:
-                pass
-            return
+    def configure_cli(self, argv=None):
+        self.__provided_cli_args = vars(parser.parse_args(argv))
+        if 'config' in self.__provided_cli_args:
+            self.config_path = self.__provided_cli_args['config']
+            self.reload()
+        os.environ['NEOCR_ALLOW_MODEL_DOWNLOADS'] = '1' if self.get_general('allow_model_downloads') else '0'
 
-        self.has_config = True
-        for key in config:
-            if key == 'general':
-                for sub_key in config[key]:
-                    self.__general_config[sub_key.lower()] = self.__parse(config[key][sub_key])
-            elif key != 'DEFAULT':
-                self.__engine_config[key.lower()] = {}
-                for sub_key in config[key]:
-                    self.__engine_config[key.lower()][sub_key.lower()] = self.__parse(config[key][sub_key])
+    def reload(self):
+        self.__general_config = {}
+        self.__engine_config = {}
+        parsed = configparser.ConfigParser(interpolation=None)
+        self.has_config = bool(parsed.read(self.config_path, encoding='utf-8'))
+        for name in parsed.sections():
+            values = {key.lower(): self.__parse(value) for key, value in parsed[name].items()}
+            if name.lower() == 'general':
+                self.__general_config.update(values)
+            else:
+                self.__engine_config[name.lower()] = values
 
     def get_general(self, value):
+        from .pipeline.settings import LAYERABLE_DEFAULTS
+        if value in LAYERABLE_DEFAULTS:
+            return None  # Processing is owned by pipeline settings, not general defaults.
         if self.__provided_cli_args.get(value, None) is not None:
             return self.__provided_cli_args[value]
         try:
@@ -244,5 +234,29 @@ class Config:
             return self.__engine_config[value]
         except KeyError:
             return {}
+
+    def pipeline_sections(self):
+        return {name[9:]: dict(values) for name, values in self.__engine_config.items() if name.startswith('pipeline.')}
+
+    def processing_overrides(self):
+        from .pipeline.settings import LAYERABLE_DEFAULTS
+        values = {key: value for key, value in self.__provided_cli_args.items() if key in LAYERABLE_DEFAULTS}
+        if 'screen_capture_regex_filter' in self.__provided_cli_args:
+            values['regex_filter'] = self.__provided_cli_args['screen_capture_regex_filter']
+        return values
+
+
+def remove_global_processing(parsed):
+    """Migration used only on explicit editor Save; credentials/paths stay intact."""
+    from .pipeline.settings import LAYERABLE_DEFAULTS
+    removed = []
+    for name in parsed.sections():
+        if name.lower().startswith('pipeline.'):
+            continue
+        for key in list(parsed[name]):
+            if key in LAYERABLE_DEFAULTS or key in ('normalization', 'screen_capture_regex_filter'):
+                del parsed[name][key]
+                removed.append(f'{name}.{key}')
+    return removed
 
 config = Config()

@@ -46,6 +46,8 @@ def _engine_info(engine_class):
         'params': params,
         'setting_overrides': list(getattr(engine_class, 'SETTING_OVERRIDES', None) or []),
         'variants': variants,
+        'evidence': getattr(engine_class, 'capability_evidence', {}),
+        'recommended_processing': dict(getattr(engine_class, 'RECOMMENDED_PROCESSING', {})),
     }
 
 
@@ -69,18 +71,12 @@ def build_config_payload():
         loaded = manager.loaded()
         pipelines = {}
         for name, descriptor in manager.known_pipelines().items():
-            pipelines[name] = {
-                'readable_name': descriptor.readable_name(),
-                'engines': {
-                    'detector': descriptor.detector,
-                    'recognizer': descriptor.recognizer,
-                    'unified': descriptor.unified,
-                    'region_detector': descriptor.region_detector,
-                },
-                'settings': descriptor.settings,
-                'named': descriptor.named,
-                'resident': name in loaded,
-            }
+            description = descriptor.describe()
+            for params in description.get('parameters', {}).values():
+                for key in list(params):
+                    if key.lower() in ('api_key', 'password', 'token', 'access_token', 'hf_token', 'secret'):
+                        params[key] = '<redacted>'
+            pipelines[name] = {**description, 'resident': name in loaded, 'load_error': manager.errors.get(name)}
         payload['pipelines'] = pipelines
         payload['settings_catalog'] = dict(LAYERABLE_DEFAULTS)
         payload['normalization_presets'] = dict(NORMALIZATION_PRESETS)
@@ -101,8 +97,12 @@ class WebsocketServerThread(threading.Thread):
         return self._loop
 
     async def send_text_coroutine(self, text):
-        for client in self.clients:
-            await client.send(text)
+        from websockets.exceptions import ConnectionClosed
+        for client in tuple(self.clients):
+            try:
+                await client.send(text)
+            except ConnectionClosed:
+                pass
 
     async def handle_control_frame(self, websocket, frame):
         frame_type = frame.get('type')
@@ -117,13 +117,19 @@ class WebsocketServerThread(threading.Thread):
                 image = frame.get('image')
                 if isinstance(image, str):
                     try:
-                        img_bytes = base64.b64decode(image)
-                        request_config = {key: value for key, value in frame.items()
-                                          if key not in ('type', 'image', 'action')}
+                        from ..pipeline.settings import validate_processing
+                        selections = {'pipeline', 'detector', 'recognizer', 'unified', 'engine', 'region_detector'}
+                        for key in selections:
+                            if frame.get(key) is not None and not isinstance(frame[key], str):
+                                raise ValueError(f'{key} must be an engine or pipeline name')
+                        processing = validate_processing({key: value for key, value in frame.items()
+                                                          if key not in selections | {'type', 'image', 'action'}})
+                        img_bytes = base64.b64decode(image, validate=True)
+                        request_config = {**{key: frame[key] for key in selections if key in frame}, **processing}
                         state.image_queue.put((img_bytes, False, None, request_config))
                         accepted = True
-                    except Exception:
-                        pass
+                    except (ValueError, TypeError) as error:
+                        await websocket.send(json.dumps({'type': 'error', 'message': str(error)}))
             await websocket.send(json.dumps({'type': 'ack', 'accepted': accepted}))
         else:
             await websocket.send(json.dumps({'type': 'error', 'message': f'Unknown control frame type: {frame_type}'}))

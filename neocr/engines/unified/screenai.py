@@ -138,6 +138,10 @@ class ChromeScreenAIEngine(BaseUnifiedEngine):
     def _download_files_if_needed(self):
         if self.model_dir.exists():
             return True
+        from ..models import downloads_disabled
+        if downloads_disabled():
+            logger.warning(f'Chrome Screen AI resources are not cached: {self.model_dir}; model downloads are disabled')
+            return False
 
         import subprocess
         import tempfile

@@ -23,7 +23,7 @@ Easy to install Windows and macOS packages can be downloaded [here](https://gith
 - A "Log Viewer" window will shop up, showing information messages. A tray icon in the macOS menu bar/Windows task bar will show up. You can close the log viewer if you want.
 - By default neocr monitors the clipboard for images and outputs recognized text back to the clipboard. You can change this from the configuration, accessible from the tray icon.
 - With a left click on the tray icon you can pause/unpause on Windows, from the right click menu (left click on macOS) you can change the engine, pause/unpause, change the screen capture area selection, take a screenshot of the selected screen/window, launch the configuration, and reopen the log viewer if you closed it. The icon will be dimmed to show when neocr is paused.
-- In these versions all the OCR engines and features are already available, you don't need to install anything else. The tray icon is always enabled and can't be turned off.
+- Packaged runtimes depend on the build's selected extras; model weights are not bundled. Missing assets or dependencies are reported when selecting a pipeline. The tray icon is always enabled in these packages.
 
 ## Installation (terminal+Python, all operating systems)
 
@@ -35,7 +35,7 @@ neocr has been tested on Python 3.11 to 3.14. It can be installed with `pip inst
 neocr
 ```
 
-This default behavior monitors the clipboard for images and outputs recognized text back to the clipboard.
+This default behavior monitors the clipboard for images and writes the active pipeline's output back to the clipboard. New configurations default to JSON; select Text in the pipeline's Output group for plain transcription. The default local PP-OCRv6 pipeline requires its extra and cached weights, or select another configured pipeline explicitly.
 
 ```shell
 neocr_config
@@ -83,7 +83,7 @@ Then launch neocr with: `PYNPUT_BACKEND_KEYBOARD=uinput neocr -r screencapture` 
 
 ## Supported engines
 
-neocr 2.0 introduces a modular architecture: **any text detector can be paired with any text recognizer** (`--detector ctd --recognizer manga_ocr`), or a **unified engine** can run the whole pipeline in a single pass (`--engine glens`). Run `neocr --list-engines` to see every engine with its capabilities (words, lines, symbols, masks, classes, confidence), languages and platform support. Models download automatically on first use, and their sources (HuggingFace repositories or direct URLs) and variants (safetensors/onnx/tflite, sizes) can be overridden per engine in the config file.
+Text detectors and recognizers can be paired, while unified engines use a full-image pass. Run `neocr --list-engines` for native capabilities, parameter defaults and documentation evidence. Model files are loaded from the cache by default; missing files are reported rather than downloaded unless you explicitly enable model downloads. See the [audited model catalog](docs/models.md) for model limitations, recommendations and tested runtimes.
 
 ### Local
 - Chrome Screen AI - **Recommended** - Possibly the best local engine to date. Setup will be done automatically, but you can also manually download the zip for your operating system from [this link](https://chrome-infra-packages.appspot.com/p/chromium/third_party/screen-ai) and extract it to the `C:/Users/yourusername/.config/screen_ai` folder (Windows) or the `~/.config/screen_ai` folder (macOS/Linux). → Terminal: install with `pip install "neocr[screenai]"`, key: `j`
@@ -95,9 +95,11 @@ neocr 2.0 introduces a modular architecture: **any text detector can be paired w
 ### Local detectors (pair with any recognizer)
 - [Comic Text Detector](https://github.com/kha-white/comic-text-detector) (`ctd`) - **Recommended for manga** - Block/line detection with text masks and mokuro-style line rectification; pair it with Manga OCR to reproduce the classic segmented pipeline. → install with `pip install "neocr[ctd]"`
 - [meiki.text.detect](https://huggingface.co/rtr46/meiki.text.detect.v0) (`meiki`) - Low-latency text detection tuned for Japanese video games. → install with `pip install "neocr[meiki]"`
-- [manga-text-detector-v0](https://huggingface.co/lordtrilink/manga-text-detector-v0) (`lordtrilink`) - One box per text region for manga pages (pt/ONNX/TFLite variants). → install with `pip install "neocr[detect-ultralytics]"`
 - [AnimeText_yolo](https://huggingface.co/deepghs/AnimeText_yolo) (`animetext`) - YOLO12 text-block detectors, five sizes (n/s/m/l/x). → install with `pip install "neocr[detect-ultralytics]"`
 - [YomiToku DBNet](https://huggingface.co/KotaroKinoshita/yomitoku-text-detector-dbnet-open-beta) (`yomitoku_dbnet`) - Scene text detection for Japanese documents. → install with `pip install "neocr[yomitoku]"`
+- `yomitoku_dbnet_v2_1`: the newer DBNet checkpoint, loaded strictly without falling back to the old model.
+- `ppocr_v6_det`: Kellenok's manga-tuned PP-OCRv6 tiny line detector (ONNX FP32/FP16). Install with `pip install "neocr[ppocr-v6]"`.
+- `shadowb`: YOLO26s masks and boxes for `frame`, `text`, and `balloon`. All classes are exported, but only text is recognized. Install with `pip install "neocr[detect-ultralytics]"`.
 - NDL DEIM (`ndl_deim`) - The NDLOCR-Lite detector, with 17 layout classes and character-count hints for the cascade recognizer. → install with `pip install "neocr[ndl]"`
 - [KoharuLayout](https://huggingface.co/mayocream/koharu-layout-rfdetr-seg-2xl-1152) (`koharu`) - Manga layout analysis with instance masks (text/onomatopoeia/bubble/panel). → install with `pip install "neocr[koharu]"`
 
@@ -107,7 +109,10 @@ neocr 2.0 introduces a modular architecture: **any text detector can be paired w
 - meiki.text.recognition (`meiki`) - Character-level recognition with bounding boxes; vertical model included. → install with `pip install "neocr[meiki]"`
 - NDL PARSEQ (`ndl_parseq`) - The NDLOCR-Lite cascade recognizer (30/50/100 character models). → install with `pip install "neocr[ndl]"`
 - [YomiToku PARSeq](https://huggingface.co/KotaroKinoshita/yomitoku-text-recognizer-parseq-open-beta) (`yomitoku_parseq`) - Scene text line recognition. → install with `pip install "neocr[yomitoku]"`
-- Manga OCR TFLite (`manga_ocr_tflite`) - Quantized KV-cached on-device variant of Manga OCR. → install with `pip install "neocr[manga-ocr-tflite]"`
+- `ppocr_v6_rec`: Kellenok's Japanese/Chinese line recognizer (ONNX FP32/FP16), with CTC confidence. Install with `pip install "neocr[ppocr-v6]"`.
+- `manga_ocr_mobile`: bluolightning's Japanese LiteRT crop reader, with a separate encoder and cached decoder. Install with `pip install "neocr[manga-ocr-mobile]"`.
+- `paddleocr_vl_manga`: sorryhyun's Japanese manga/SFX reader, requiring the PaddleOCR-VL-1.6 base, LoRA adapter and fine-tuned vision tower. Install with `pip install "neocr[paddleocr-vl-manga]"`; this model is much heavier than the other crop readers.
+- Hayai's torch-free ONNX variant is available through `pip install "neocr[hayai-onnx]"` and the pipeline's `recognizer.backend = onnx` option.
 
 ### Local unified (other)
 - WinRT OCR: **Windows 10/11 only** - It can also be used by installing winocr on a Windows virtual machine and running the server there (`winocr_serve`) and specifying the IP address of the Windows VM/machine in the config file. → Terminal: install with `pip install "neocr[winocr]"`, key: `w`
@@ -121,7 +126,7 @@ neocr 2.0 introduces a modular architecture: **any text detector can be paired w
 - Azure Document Intelligence - You need to specify an api key and an endpoint in the config file → Terminal: install with `pip install "neocr[azure]"`, key: `v`
 - OCRSpace - You need to specify an api key in the config file. → Terminal key: `o`
 
-## Pipelines (2.1)
+## Pipeline Configuration
 
 Any detector pairs with any recognizer; a pipeline is either a pair, a
 unified engine, or a cascade (`region_detector` + `detector` +
@@ -141,15 +146,44 @@ recognizer = hayai
 normalization_nfkc = true
 ```
 
-Pipelines not preloaded are available on demand from the terminal picker
-(any keypress), the tray menu, `neocr --pipeline <name>` or websocket
-requests (`{"type": "ocr", "pipeline": "manga", "image": ...}` — requests
-may also override any layerable setting). `neocr --list-pipelines` lists
-everything with composed capabilities. Settings resolve as
-request > pipeline > model > global, and model parameters are declared in
-a typed schema surfaced by `neocr --list-engines`, the config editor and
-the websocket config payload. Model runtimes (torch / onnx fp32-fp16-int8
-/ tflite) are selected per engine or via a global `backend_preference`.
+Processing is configured only on pipelines. There is no global Processing
+tab. The pipeline editor groups Models, Image Preparation, Detection &
+Layout, Text Cleanup, and Output, with tooltips and a Recommended/Customized
+indicator on each processing control. Explicit overrides, including `false`,
+are preserved. Shared model sources and credentials are not reset when you
+restore processing recommendations.
+
+Pipelines not preloaded remain available on demand. Processing resolves as
+**model/pipeline recommendations < explicit pipeline overrides < request
+overrides**. Use dotted keys such as `detector.thresh = 0.15` or
+`recognizer.num_beams = 1` for model tuning scoped to one pipeline.
+
+On explicit editor Save, old global processing keys are removed and the
+original configuration is backed up to `.before-pipeline-processing.bak`.
+The removed engines are not silently substituted; affected named pipelines
+must select a replacement. Cached weights are never deleted by migration.
+
+JSON keeps the existing `paragraphs` tree and adds `layout_regions`, including
+class labels/IDs, source, confidence, polygons, parent links, and losslessly
+compressed masks. Region-only models do not claim native line boxes. Read
+[the pipeline guide](docs/specs/pipeline-management.md) for details.
+
+## Testing And Inspection
+
+Run fast regressions with `python -m unittest discover -s tests -v`. GUI tests
+require a Tk display; cached-model tests are skipped by default.
+Cached-model tests are opt-in with `NEOCR_MODEL_TESTS=1` and should be run
+with `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1`.
+
+`neocr_benchmark --pipeline NAME --paths FOLDER --output REPORT_FOLDER`
+writes metrics, reader-facing JSON and original-coordinate overlay PNGs.
+Only adjacent `.json` annotations are treated as ground truth; `.mokuro`
+files are not. Use `--hygiene-only` for visual test sets. Extra predicted text
+counts as insertions, matching uses geometry rather than convenient text
+similarity, and region-level, native-line and page-order CER are reported
+separately. Scores are not directly comparable to the optimistic 2.x metric.
+See [the evaluation notes](docs/evaluation.md) for the small local sample and
+its limitations; smoke execution does not establish general OCR accuracy.
 
 ## Adding new engines
 
@@ -159,7 +193,11 @@ Engines are plain Python modules dropped into `neocr/engines/detectors/`, `neocr
 - a **recognizer** implements `recognize_texts(image, crops, detections) -> OcrTextResult`;
 - a **unified** engine implements `read_full_image(image) -> OcrResult`.
 
-Return as much rich metadata as your model produces (bounding boxes, polygons, segmentation masks, class labels, confidences, line grouping, reading order) — the optional `BaseDetector`/`BaseRecognizer`/`BaseUnifiedEngine` blueprints in `neocr/pipeline/base.py` document every metadata field. Declare `ModelSpec`s to get automatic HuggingFace/direct-URL downloads with variant and size selection for free (see `neocr/engines/models.py`).
+Return as much native metadata as the model produces. Declare a `PARAMS`
+schema, a `RECOMMENDED_PROCESSING` mapping, a precise capability description,
+and documentation evidence. Model-specific tensor preprocessing remains in
+the adapter. Use the shared model resolver for explicit file/variant
+selection; it never silently substitutes an incompatible checkpoint.
 
 ## Links
 

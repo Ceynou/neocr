@@ -30,9 +30,12 @@ def backend_available(name: str) -> bool:
             import transformers  # noqa: F401
         elif name == 'tflite':
             try:
-                import tflite_runtime  # noqa: F401
+                from ai_edge_litert.interpreter import Interpreter  # noqa: F401
             except ImportError:
-                import tensorflow  # noqa: F401
+                try:
+                    from tflite_runtime.interpreter import Interpreter  # noqa: F401
+                except ImportError:
+                    from tensorflow.lite.python.interpreter import Interpreter  # noqa: F401
         else:
             return False
     except ImportError:
@@ -91,21 +94,23 @@ def onnx_session(path, config: Optional[dict] = None, intra_threads: Optional[in
     if config.get('force_cpu', False):
         device = 'cpu'
     providers = ['CPUExecutionProvider']
-    if device in ('cuda', 'auto', 'gpu'):
+    if device in ('cuda', 'auto', 'gpu') and 'CUDAExecutionProvider' in ort.get_available_providers():
         providers = ['CUDAExecutionProvider', 'CPUExecutionProvider']
     return ort.InferenceSession(str(path), sess_options=opts, providers=providers)
 
 
 def tflite_interpreter(path, config: Optional[dict] = None, num_threads: Optional[int] = None):
     """
-    Create a TFLite Interpreter via tflite_runtime when available,
-    falling back to full tensorflow (Windows).
+    Create an interpreter via LiteRT, tflite_runtime, or full TensorFlow.
     """
     config = config or {}
     try:
-        from tflite_runtime.interpreter import Interpreter
+        from ai_edge_litert.interpreter import Interpreter
     except ImportError:
-        from tensorflow.lite.python.interpreter import Interpreter
+        try:
+            from tflite_runtime.interpreter import Interpreter
+        except ImportError:
+            from tensorflow.lite.python.interpreter import Interpreter
     kwargs = {'model_path': str(path)}
     threads = num_threads or int(config.get('num_threads', 4) or 4)
     if threads:
@@ -118,6 +123,8 @@ def torch_device(config: Optional[dict] = None) -> str:
     config = config or {}
     if config.get('force_cpu', False):
         return 'cpu'
+    if config.get('device') and config['device'] != 'auto':
+        return config['device']
     import torch
     if torch.cuda.is_available():
         return 'cuda'

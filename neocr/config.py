@@ -32,7 +32,7 @@ parser.add_argument('-rec', '--recognizer', type=str, default=argparse.SUPPRESS,
 parser.add_argument('-e', '--engine', type=str, default=argparse.SUPPRESS,
                     help='Unified OCR engine to use (single-pass detection+recognition). Takes precedence over --detector/--recognizer.')
 parser.add_argument('-el', '--engines', type=str, default=argparse.SUPPRESS,
-                    help='OCR engine configurations to load, separated by commas. Each entry is either a unified engine name or detector/recognizer names joined by a + (e.g. "glens,ctd+manga_ocr"). The first one is used by default.')
+                    help='OCR engine configurations to load, separated by commas. Each entry is either a unified engine name or detector/recognizer names joined by a + (e.g. "glens,ppocr_v6_det+ppocr_v6_rec"). The first one is used by default.')
 parser.add_argument('-es', '--engine_secondary', type=str, default=argparse.SUPPRESS,
                     help='Local OCR engine configuration to use for two-pass screen capture processing.')
 parser.add_argument('-cpm', '--crop_padding_mode', type=str, default=argparse.SUPPRESS,
@@ -43,6 +43,8 @@ parser.add_argument('--pipeline', type=str, default=argparse.SUPPRESS,
                     help='Named pipeline to use (one-shot/preload); resolves [pipeline.<name>] sections, unified engines or detector+recognizer pairs.')
 parser.add_argument('--preload', type=str, default=argparse.SUPPRESS,
                     help='Comma-separated pipelines to preload at launch (overrides the engines setting).')
+parser.add_argument('--convert-ncnn', nargs='*', metavar='ENGINE', default=argparse.SUPPRESS,
+                    help='Convert these engines for a Vulkan GPU now instead of on first use, with their configured parameters, then exit. Select the result with "backend = ncnn" in the engine\'s parameters. Without names, list the engines that support it.')
 parser.add_argument('--list-engines', action='store_true',
                     help='List all available detector, recognizer and unified engines with their capabilities and languages, then exit.')
 parser.add_argument('--list-pipelines', action='store_true',

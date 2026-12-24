@@ -1,11 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
-from PyInstaller.utils.hooks import collect_data_files, collect_submodules
+from PyInstaller.utils.hooks import collect_submodules
 
-datas = collect_data_files('rapidocr', include_py_files=False)
-datas += collect_data_files('unidic_lite', include_py_files=False)
-datas += [( 'neocr/data', 'neocr/data' )]
-datas += [( 'neocr/engines/_data', 'neocr/engines/_data' )]
-datas += [( 'neocr/engines/_vendor/yomitoku/resource', 'neocr/engines/_vendor/yomitoku/resource' )]
+datas = [( 'neocr/data', 'neocr/data' )]
 hiddenimports = collect_submodules('pynputfix')
 hiddenimports += collect_submodules('pystrayfix')
 hiddenimports += collect_submodules('desktop_notifier')
@@ -16,6 +12,7 @@ hiddenimports += collect_submodules('neocr.processing')
 hiddenimports += collect_submodules('neocr.engines')
 hiddenimports += collect_submodules('neocr.engines.detectors')
 hiddenimports += collect_submodules('neocr.engines.recognizers')
+hiddenimports += collect_submodules('neocr.engines.masks')
 hiddenimports += collect_submodules('neocr.engines.unified')
 
 a = Analysis(

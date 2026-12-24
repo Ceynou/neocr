@@ -41,6 +41,12 @@ class OutputTests(unittest.TestCase):
         self.assertEqual(line['text'], 'A B')
         self.assertEqual(line['raw_text'], '\uff21 B')
 
+    def test_masks_can_be_left_out_of_the_result(self):
+        p = OcrPipeline(Detector([detection((0, 0, 100, 100), label='frame', mask=np.ones((100, 100), dtype=np.uint8))]),
+                        Recognizer(['A']))
+        result = p.run(Image.new('RGB', (100, 100)), settings=merge_settings(request_layer={'layout_masks': False}))
+        self.assertEqual([region.mask for region in result.layout_regions], [None])
+
     def test_failed_ocr_returns_false_and_sends_error(self):
         state.reset()
         messages = []
@@ -137,6 +143,70 @@ class WebSocketTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual({region['class_label'] for region in result['layout_regions']}, {'frame', 'text'})
                 self.assertEqual(result['layout_regions'][0]['mask']['encoding'], 'zlib+base64')
                 self.assertFalse(pipeline.settings.normalization_nfkc)
+
+
+    async def test_queued_requests_are_answered_by_id_to_their_sender_only(self):
+        import websockets
+        from neocr.inputs.websocket_server import WebsocketServerThread
+        from neocr.processing.lookahead import LookAhead
+        from neocr.run import _report_error, resolve_image
+        state.reset()
+        state.engine_instances = [OcrPipeline(Detector([detection((20, 20, 80, 80))]), Recognizer(['A']),
+                                              settings=merge_settings())]
+        state.pipeline_manager = SimpleNamespace()
+        server = state.websocket_server_thread = WebsocketServerThread(True)
+        server._loop = asyncio.get_running_loop()
+        server._event.set()
+        output = OutputResult()
+        output.write_to, output.verbosity = 'websocket', 0
+        good = io.BytesIO()
+        Image.new('RGB', (100, 100)).save(good, format='PNG')
+
+        def serve(count):
+            answered = 0
+            while answered < count:
+                job = ahead.next(timeout=5)
+                self.assertIsNotNone(job)
+                answered += 1
+                if job.error:
+                    _report_error(job.error, job.reply)
+                else:
+                    output(job.image, None, False, False, False, request_config=job.pipeline,
+                           request_settings=job.settings, page=job.page, reply=job.reply)
+
+        def ask(number, data):
+            return json.dumps({'type': 'ocr', 'id': number, 'image': base64.b64encode(data).decode()})
+        async with websockets.serve(server.server_handler, '127.0.0.1', 0) as listener:
+            url = f'ws://127.0.0.1:{listener.sockets[0].getsockname()[1]}'
+            async with websockets.connect(url) as client, websockets.connect(url) as listening:
+                gone = await websockets.connect(url)
+                await gone.send(ask(99, good.getvalue()))
+                await gone.recv()
+                await gone.close()
+                for _ in range(100):
+                    if len(server.clients) == 2:
+                        break
+                    await asyncio.sleep(.02)
+                for number in range(5):
+                    await client.send(ask(number, b'not an image' if number == 2 else good.getvalue()))
+                ahead = LookAhead(resolve_image)
+                ahead.start()
+                await asyncio.to_thread(serve, 5)
+                messages = [json.loads(await asyncio.wait_for(client.recv(), 5)) for _ in range(10)]
+                state.terminated.set()
+                await asyncio.to_thread(ahead.join)
+                answers = [message for message in messages if message.get('type') != 'ack']
+                self.assertEqual([answer['id'] for answer in answers], [0, 1, 2, 3, 4])
+                self.assertEqual([answer.get('type') for answer in answers], [None, None, 'error', None, None])
+                self.assertEqual(answers[4]['paragraphs'][0]['lines'][0]['text'], 'A')
+                with self.assertRaises(asyncio.TimeoutError):
+                    await asyncio.wait_for(listening.recv(), .1)
+
+    def test_jpeg_xl_images_open(self):
+        from neocr.pipeline.utils import input_to_pil_image
+        data = io.BytesIO()
+        Image.new('RGB', (20, 10), 'red').save(data, format='JXL')
+        self.assertEqual(input_to_pil_image(data.getvalue())[0].size, (20, 10))
 
 
 if __name__ == '__main__':

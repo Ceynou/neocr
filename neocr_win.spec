@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-from PyInstaller.utils.hooks import collect_data_files, collect_submodules
+from PyInstaller.utils.hooks import collect_submodules
 from PyInstaller.utils.win32.versioninfo import (
     VSVersionInfo,
     FixedFileInfo,
@@ -15,14 +15,19 @@ import pathlib
 sys.path.insert(0, str(pathlib.Path().absolute()))
 from neocr import __version__, __version_string__
 
-datas = collect_data_files('rapidocr', include_py_files=False)
-datas += collect_data_files('unidic_lite', include_py_files=False)
-datas += collect_data_files('manga_ocr', include_py_files=True)
-datas += [( 'neocr/data', 'neocr/data' )]
-datas += [( 'ndlocr_lite/config', 'ndlocr_lite/config' )]
+datas = [( 'neocr/data', 'neocr/data' )]
 hiddenimports = collect_submodules('pynputfix')
 hiddenimports += collect_submodules('pystrayfix')
 hiddenimports += collect_submodules('desktop_notifier')
+hiddenimports += collect_submodules('PIL')
+hiddenimports += collect_submodules('neocr')
+hiddenimports += collect_submodules('neocr.inputs')
+hiddenimports += collect_submodules('neocr.processing')
+hiddenimports += collect_submodules('neocr.engines')
+hiddenimports += collect_submodules('neocr.engines.detectors')
+hiddenimports += collect_submodules('neocr.engines.recognizers')
+hiddenimports += collect_submodules('neocr.engines.masks')
+hiddenimports += collect_submodules('neocr.engines.unified')
 
 version_info = VSVersionInfo(
     ffi=FixedFileInfo(

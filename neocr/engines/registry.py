@@ -1,11 +1,11 @@
 """
 Engine auto-registry.
 
-All engine modules under neocr/engines/{detectors,recognizers,unified} are
-imported automatically on package import; classes exposing a `name` and one
-of the duck-typed contracts (`detect_bboxes`, `recognize_texts`,
-`read_full_image`) are collected into AVAILABLE_DETECTORS,
-AVAILABLE_RECOGNIZERS and AVAILABLE_UNIFIED.
+All engine modules under neocr/engines/{detectors,recognizers,masks,unified}
+are imported automatically on package import; classes exposing a `name` and
+one of the duck-typed contracts (`detect_bboxes`, `recognize_texts`,
+`mask_texts`, `read_full_image`) are collected into AVAILABLE_DETECTORS,
+AVAILABLE_RECOGNIZERS, AVAILABLE_MASKERS and AVAILABLE_UNIFIED.
 
 Engine modules MUST keep their heavy dependencies (torch, transformers,
 onnxruntime, ultralytics, ...) inside lazy imports (engine __init__ or call
@@ -22,6 +22,7 @@ from loguru import logger
 
 from ..pipeline.base import (
     BaseDetector,
+    BaseMasker,
     BaseRecognizer,
     BaseUnifiedEngine,
     get_engine_kinds,
@@ -30,15 +31,17 @@ from ..pipeline.base import (
 _ENGINE_SUBPACKAGES = {
     'detector': 'neocr.engines.detectors',
     'recognizer': 'neocr.engines.recognizers',
+    'masker': 'neocr.engines.masks',
     'unified': 'neocr.engines.unified',
 }
 
 AVAILABLE_DETECTORS: Dict[str, Type] = {}
 AVAILABLE_RECOGNIZERS: Dict[str, Type] = {}
+AVAILABLE_MASKERS: Dict[str, Type] = {}
 AVAILABLE_UNIFIED: Dict[str, Type] = {}
 
 # Classes to never register (blueprints)
-_EXCLUDED = (BaseDetector, BaseRecognizer, BaseUnifiedEngine)
+_EXCLUDED = (BaseDetector, BaseRecognizer, BaseMasker, BaseUnifiedEngine)
 
 
 def _iter_engine_modules(package_name: str):
@@ -81,6 +84,8 @@ def _collect_module(module_name: str):
             AVAILABLE_DETECTORS[name] = obj
         if 'recognizer' in kinds:
             AVAILABLE_RECOGNIZERS[name] = obj
+        if 'masker' in kinds:
+            AVAILABLE_MASKERS[name] = obj
         if 'unified' in kinds:
             AVAILABLE_UNIFIED[name] = obj
 
@@ -89,6 +94,7 @@ def scan_engines():
     """(Re)scan all engine subpackages and populate the AVAILABLE_* dicts."""
     AVAILABLE_DETECTORS.clear()
     AVAILABLE_RECOGNIZERS.clear()
+    AVAILABLE_MASKERS.clear()
     AVAILABLE_UNIFIED.clear()
     seen_modules = set()
     for package_name in _ENGINE_SUBPACKAGES.values():
@@ -107,6 +113,10 @@ def list_recognizers() -> List[str]:
     return sorted(AVAILABLE_RECOGNIZERS.keys())
 
 
+def list_maskers() -> List[str]:
+    return sorted(AVAILABLE_MASKERS.keys())
+
+
 def list_unified() -> List[str]:
     return sorted(AVAILABLE_UNIFIED.keys())
 
@@ -115,6 +125,7 @@ def get_engine_class(name: str, kind: str):
     table = {
         'detector': AVAILABLE_DETECTORS,
         'recognizer': AVAILABLE_RECOGNIZERS,
+        'masker': AVAILABLE_MASKERS,
         'unified': AVAILABLE_UNIFIED,
     }
     return table[kind].get(name)
@@ -128,6 +139,8 @@ def engines_summary() -> str:
         lines.append('detectors: ' + ', '.join(list_detectors()))
     if AVAILABLE_RECOGNIZERS:
         lines.append('recognizers: ' + ', '.join(list_recognizers()))
+    if AVAILABLE_MASKERS:
+        lines.append('text masks: ' + ', '.join(list_maskers()))
     return ' | '.join(lines) if lines else 'no engines found'
 
 

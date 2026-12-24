@@ -33,7 +33,8 @@ def _engine_info(engine_class):
     if family is not None:
         variants = [
             {'filename': s.filename, 'repo_id': s.repo_id, 'url': s.url,
-             'backend': s.backend, 'precision': s.precision, 'size': s.size, 'variant': s.variant}
+             'backend': s.backend, 'precision': s.precision, 'size': s.size, 'variant': s.variant,
+             'version': s.version}
             for s in family.specs
         ]
     return {
@@ -52,13 +53,15 @@ def _engine_info(engine_class):
 
 
 def build_config_payload():
-    from ..engines.registry import AVAILABLE_DETECTORS, AVAILABLE_RECOGNIZERS, AVAILABLE_UNIFIED
+    from ..engines.registry import AVAILABLE_DETECTORS, AVAILABLE_MASKERS, AVAILABLE_RECOGNIZERS, AVAILABLE_UNIFIED
 
     payload = {
         'type': 'config',
+        'request_ids': True,  # `ocr` frames may carry an `id`; see docs/specs/pipeline-management.md
         'engines': {
             'detectors': {name: _engine_info(cls) for name, cls in AVAILABLE_DETECTORS.items()},
             'recognizers': {name: _engine_info(cls) for name, cls in AVAILABLE_RECOGNIZERS.items()},
+            'maskers': {name: _engine_info(cls) for name, cls in AVAILABLE_MASKERS.items()},
             'unified': {name: _engine_info(cls) for name, cls in AVAILABLE_UNIFIED.items()},
         },
         'active': getattr(state, 'active_engine_config', None),
@@ -81,6 +84,30 @@ def build_config_payload():
         payload['settings_catalog'] = dict(LAYERABLE_DEFAULTS)
         payload['normalization_presets'] = dict(NORMALIZATION_PRESETS)
     return payload
+
+
+class Reply:
+    """Where the answer to a request with an `id` goes: only to the client that asked."""
+
+    def __init__(self, server, websocket, request_id):
+        self.server, self.websocket, self.id = server, websocket, request_id
+
+    @property
+    def closed(self):
+        return self.websocket not in self.server.clients
+
+    def send(self, message):
+        return self.send_raw(json.dumps({'id': self.id, **message}, ensure_ascii=False))
+
+    def send_raw(self, text):
+        return asyncio.run_coroutine_threadsafe(self._send(text), self.server.loop)
+
+    async def _send(self, text):
+        from websockets.exceptions import ConnectionClosed
+        try:
+            await self.websocket.send(text)
+        except ConnectionClosed:
+            pass
 
 
 class WebsocketServerThread(threading.Thread):
@@ -113,6 +140,7 @@ class WebsocketServerThread(threading.Thread):
                 await websocket.send(json.dumps({'type': 'error', 'message': f'Unknown config action: {frame.get("action")}'}))
         elif frame_type == 'ocr':
             accepted = False
+            tag = {'id': frame['id']} if frame.get('id') is not None else {}
             if self.read and not state.paused.is_set():
                 image = frame.get('image')
                 if isinstance(image, str):
@@ -122,15 +150,19 @@ class WebsocketServerThread(threading.Thread):
                         for key in selections:
                             if frame.get(key) is not None and not isinstance(frame[key], str):
                                 raise ValueError(f'{key} must be an engine or pipeline name')
+                        if tag and not isinstance(frame['id'], (str, int)):
+                            raise ValueError('id must be a string or a number')
                         processing = validate_processing({key: value for key, value in frame.items()
-                                                          if key not in selections | {'type', 'image', 'action'}})
+                                                          if key not in selections | {'type', 'image', 'action', 'id'}})
                         img_bytes = base64.b64decode(image, validate=True)
                         request_config = {**{key: frame[key] for key in selections if key in frame}, **processing}
+                        if tag:
+                            request_config['reply'] = Reply(self, websocket, frame['id'])
                         state.image_queue.put((img_bytes, False, None, request_config))
                         accepted = True
                     except (ValueError, TypeError) as error:
-                        await websocket.send(json.dumps({'type': 'error', 'message': str(error)}))
-            await websocket.send(json.dumps({'type': 'ack', 'accepted': accepted}))
+                        await websocket.send(json.dumps({**tag, 'type': 'error', 'message': str(error)}))
+            await websocket.send(json.dumps({**tag, 'type': 'ack', 'accepted': accepted}))
         else:
             await websocket.send(json.dumps({'type': 'error', 'message': f'Unknown control frame type: {frame_type}'}))
 
@@ -185,7 +217,8 @@ class WebsocketServerThread(threading.Thread):
             self._stop_event = stop_event = asyncio.Event()
             self._event.set()
             websocket_port = config.get_general('websocket_port')
-            self.server = start_server = websockets.serve(self.server_handler, '0.0.0.0', websocket_port, max_size=1000000000)
+            self.server = start_server = websockets.serve(self.server_handler, '0.0.0.0', websocket_port, max_size=1000000000,
+                                                          compression=None)  # Images and masks are compressed already
             try:
                 async with start_server:
                     await stop_event.wait()

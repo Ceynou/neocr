@@ -8,6 +8,39 @@ from .settings import normalize_text
 
 _KANA = re.compile(r'[\u3041-\u3096\u30a1-\u30fa\u30fc]')
 _KANJI = re.compile(r'[\u3400-\u4dbf\u4e00-\u9fff]')
+_KATAKANA = re.compile(r'[\u30a0-\u30ff]')
+
+
+def _ruby_text(text):
+    """Chimahon's hybrid filter (PR #41) content rules: never kanji; Latin only beside
+    katakana; digits only beside katakana or Latin. Ruby must also contain kana here,
+    so lone punctuation boxes are never taken for ruby."""
+    if not text or _KANJI.search(text) or not _KANA.search(text):
+        return False
+    latin, katakana = re.search('[A-Za-z]', text), _KATAKANA.search(text)
+    if latin and not katakana:
+        return False
+    return not (re.search('[0-9]', text) and not katakana and not latin)
+
+
+def _ruby_position(a, b):
+    """Whether pixel rectangle `a` hugs the right of vertical body text `b`, or the top of
+    horizontal body text, within 30% of the body thickness (Chimahon's hybrid filter)."""
+    limit = 0.30 * min(b[2] - b[0], b[3] - b[1])
+    x_shared = max(0, min(a[2], b[2]) - max(a[0], b[0]))
+    y_shared = max(0, min(a[3], b[3]) - max(a[1], b[1]))
+    x_gap = 0 if x_shared > 0 else min(abs(a[0] - b[2]), abs(a[2] - b[0]))
+    y_gap = 0 if y_shared > 0 else min(abs(a[1] - b[3]), abs(a[3] - b[1]))
+    beside = x_gap < limit and y_shared / max(min(a[3] - a[1], b[3] - b[1]), 1e-3) > 0.05
+    above = y_gap < limit and x_shared / max(min(a[2] - a[0], b[2] - b[0]), 1e-3) > 0.05
+    right = beside and (b[0] + b[2]) < (a[0] + a[2])
+    top = above and (b[1] + b[3]) > (a[1] + a[3])
+    width, height = b[2] - b[0], b[3] - b[1]
+    if height > 1.2 * width:
+        return right
+    if width > 1.2 * height:
+        return top
+    return right or top
 
 
 def process_result(result, settings):
@@ -40,6 +73,12 @@ def process_result(result, settings):
             line.writing_direction = 'TOP_TO_BOTTOM' if settings.text_orientation == 'vertical' else 'LEFT_TO_RIGHT'
             line.metadata['orientation_source'] = 'pipeline'
 
+    if settings.min_line_confidence > 0:
+        for index, line in enumerate(lines):
+            if line.confidence is not None and line.confidence < settings.min_line_confidence:
+                removed.add(index)
+                reasons[index] = 'low confidence'
+
     if settings.deduplicate:
         # Most reliable read first. Region reads must never swallow genuine
         # line geometry, even if their output happens to contain more words.
@@ -49,6 +88,8 @@ def process_result(result, settings):
         ))
         accepted = []
         for index in ranked:
+            if index in removed:
+                continue
             line = lines[index]
             text = re.sub(r'\s+', '', line.text or '')
             if not text:
@@ -68,36 +109,20 @@ def process_result(result, settings):
 
     if settings.furigana_filter and settings.language.startswith('ja'):
         for index, line in enumerate(lines):
-            if index in removed or line.granularity != 'line' or not line.text:
-                continue
-            letters = [ch for ch in line.text if ch.isalpha()]
-            if not letters or _KANJI.search(line.text) or sum(bool(_KANA.fullmatch(ch)) for ch in letters) / len(letters) < 0.9:
+            if index in removed or line.granularity != 'line' or not _ruby_text(line.text):
                 continue
             a = rect(line)
-            vertical = line.writing_direction == 'TOP_TO_BOTTOM'
-            if line.writing_direction not in ('TOP_TO_BOTTOM', 'LEFT_TO_RIGHT'):
-                continue
-            thickness = a[2] - a[0] if vertical else a[3] - a[1]
+            thickness = min(a[2] - a[0], a[3] - a[1])
             for parent_index, parent in enumerate(lines):
                 if parent_index == index or parent_index in removed or parent.granularity != 'line':
                     continue
-                if parent.writing_direction != line.writing_direction or not _KANJI.search(parent.text or ''):
+                if not _KANJI.search(parent.text or ''):
                     continue
                 container, parent_container = line.metadata.get('parent_region_id'), parent.metadata.get('parent_region_id')
                 if container and parent_container and container != parent_container:
                     continue
                 b = rect(parent)
-                parent_thickness = b[2] - b[0] if vertical else b[3] - b[1]
-                if not 0 < thickness <= 0.65 * parent_thickness:
-                    continue
-                if vertical:
-                    # Ruby sits to the right of vertical body text.
-                    gap = a[0] - b[2]
-                    along = max(0, min(a[3], b[3]) - max(a[1], b[1])) / max(a[3] - a[1], 1e-9)
-                else:
-                    gap = b[1] - a[3]
-                    along = max(0, min(a[2], b[2]) - max(a[0], b[0])) / max(a[2] - a[0], 1e-9)
-                if -0.2 * parent_thickness <= gap <= 1.5 * parent_thickness and along >= 0.6:
+                if 0 < thickness <= 0.75 * min(b[2] - b[0], b[3] - b[1]) and _ruby_position(a, b):
                     removed.add(index)
                     reasons[index] = 'ruby'
                     break

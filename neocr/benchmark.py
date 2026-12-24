@@ -6,6 +6,7 @@ counts as insertions; region reads are not advertised as native line reads.
 """
 
 import argparse
+import itertools
 import json
 import re
 import time
@@ -172,6 +173,71 @@ def write_overlay(image, result, path):
     overlay.save(path)
 
 
+def parse_value(raw):
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return raw
+
+
+def choose(trials, metric):
+    """`trials` is [(label, page reports)] over the same pages -> (index of the best trial, its CER, the CER
+    when each page is read with the trial that was best on the other pages)."""
+    errors = np.array([[page[metric]['errors'] for page in pages] for _, pages in trials])
+    total = max(1, sum(page[metric]['reference_characters'] for page in trials[0][1]))
+    best = int(errors.sum(1).argmin())
+    others = errors.sum(1, keepdims=True) - errors
+    unseen = errors[others.argmin(0), np.arange(errors.shape[1])].sum()
+    return best, errors[best].sum() / total, unseen / total
+
+
+def sweep(manager, descriptor, images, options, overrides, metric, output=None):
+    """Try every combination of `options`, {name: values}, one pipeline in memory at a time."""
+    import gc
+    from .pipeline.settings import merge_settings
+    names, trials, pipeline, built = sorted(options, key=lambda name: '.' not in name), [], None, None
+    pages = [(path, json.loads(path.with_suffix('.json').read_text(encoding='utf-8')))
+             for path in images if path.with_suffix('.json').exists()]
+    if not pages:
+        raise ValueError('A sweep needs annotated pages')
+    base = {role: dict(values) for role, values in descriptor.parameters.items()}
+    for values in itertools.product(*(options[name] for name in names)):
+        trial = dict(zip(names, values))
+        model = {name: value for name, value in trial.items() if '.' in name}
+        if pipeline is None or model != built:
+            pipeline = None
+            gc.collect()
+            descriptor.parameters = {role: dict(entries) for role, entries in base.items()}
+            for name, value in model.items():
+                role, parameter = name.split('.', 1)
+                descriptor.parameters.setdefault(role, {})[parameter] = value
+            pipeline, built = manager.build(descriptor), model
+            if not pipeline.available:
+                raise RuntimeError('Pipeline could not be loaded from local assets')
+        settings = merge_settings(recommendations=pipeline.settings.values, request_layer={
+            **overrides, **{name: value for name, value in trial.items() if '.' not in name}})
+        start, reports = time.monotonic(), []
+        for path, reference in pages:
+            with Image.open(path) as opened:
+                image = opened.convert('RGB')
+            reports.append(evaluate_result(pipeline.run(image, settings=settings), image.size, reference))
+        if reports[0].get(metric) is None:
+            raise ValueError(f'This pipeline has no {metric} score')
+        trials.append((trial, reports))
+        scores = {key: round(sum(page[key]['errors'] for page in reports)
+                             / max(1, sum(page[key]['reference_characters'] for page in reports)), 4)
+                  for key in ('native_lines', 'regions') if reports[0].get(key)}
+        print(json.dumps({**trial, **scores, 'seconds': round(time.monotonic() - start, 1)}, ensure_ascii=False), flush=True)
+    best, cer, unseen = choose(trials, metric)
+    summary = {'best': trials[best][0], 'metric': metric, 'cer': round(float(cer), 4),
+               'cer_on_unseen_pages': round(float(unseen), 4)}
+    print(json.dumps(summary, ensure_ascii=False))
+    if output:
+        output.mkdir(parents=True, exist_ok=True)
+        (output / 'sweep.json').write_text(json.dumps({**summary, 'trials': trials}, ensure_ascii=False, indent=1), encoding='utf-8')
+    return summary
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config')
@@ -179,12 +245,18 @@ def main(argv=None):
     parser.add_argument('--detector')
     parser.add_argument('--region-detector')
     parser.add_argument('--recognizer')
+    parser.add_argument('--aligner', help='Character-box reader placing block text on lines (recognition_unit=block).')
+    parser.add_argument('--masker', help='Text mask stage; add --set mask_crops=true to hide the artwork from the recognizer.')
     parser.add_argument('--engine')
     parser.add_argument('--paths', nargs='+')
     parser.add_argument('--hygiene-only', action='store_true', help='Never score sidecars as ground truth.')
     parser.add_argument('--output', type=Path, help='Write report, JSON OCR and original-coordinate overlay PNGs here.')
     parser.add_argument('--set', action='append', default=[], metavar='SETTING=VALUE')
     parser.add_argument('--model-param', action='append', default=[], metavar='ROLE.PARAMETER=VALUE')
+    parser.add_argument('--sweep', action='append', default=[], metavar='NAME=V1,V2',
+                        help='Try these values of a processing setting or ROLE.PARAMETER on annotated pages; repeat it to '
+                             'try every combination. Reports the best one and how well such a choice does on unseen pages.')
+    parser.add_argument('--metric', choices=['native_lines', 'regions'], default='native_lines', help='Score a sweep optimizes.')
     args = parser.parse_args(argv)
     from .config import Config
     from .pipeline_manager import PipelineDescriptor, PipelineManager
@@ -194,7 +266,8 @@ def main(argv=None):
     manager = PipelineManager(configuration=Config(config_path=args.config))
     descriptor = manager.resolve(args.pipeline) if args.pipeline else PipelineDescriptor(
         'benchmark', detector=args.detector, recognizer=args.recognizer,
-        unified=args.engine, region_detector=args.region_detector)
+        unified=args.engine, region_detector=args.region_detector, aligner=args.aligner,
+        masker=args.masker)
     if descriptor is None:
         parser.error('Unknown pipeline')
     for entry in args.model_param:
@@ -202,27 +275,29 @@ def main(argv=None):
         role, dot, parameter = key.partition('.')
         if not separator or not dot:
             parser.error('--model-param requires role.parameter=value')
-        try:
-            value = json.loads(raw)
-        except ValueError:
-            value = raw
-        descriptor.parameters.setdefault(role, {})[parameter] = value
-    pipeline = manager.build(descriptor)
-    if not pipeline.available:
-        raise RuntimeError('Pipeline could not be loaded from local assets')
+        descriptor.parameters.setdefault(role, {})[parameter] = parse_value(raw)
     overrides = {}
     for entry in args.set:
         key, separator, raw = entry.partition('=')
         if not separator:
             parser.error('--set requires setting=value')
-        try:
-            overrides[key] = json.loads(raw)
-        except ValueError:
-            overrides[key] = raw
-    settings = merge_settings(recommendations=pipeline.settings.values, request_layer=overrides)
+        overrides[key] = parse_value(raw)
     images = find_test_data(args.paths)
     if not images:
         parser.error('No images found')
+    if args.sweep:
+        options = {}
+        for entry in args.sweep:
+            name, separator, raw = entry.partition('=')
+            if not separator:
+                parser.error('--sweep requires name=value,value')
+            options[name] = [parse_value(value) for value in raw.split(',')]
+        sweep(manager, descriptor, images, options, overrides, args.metric, args.output)
+        return
+    pipeline = manager.build(descriptor)
+    if not pipeline.available:
+        raise RuntimeError('Pipeline could not be loaded from local assets')
+    settings = merge_settings(recommendations=pipeline.settings.values, request_layer=overrides)
     if args.output:
         args.output.mkdir(parents=True, exist_ok=True)
     reports = []

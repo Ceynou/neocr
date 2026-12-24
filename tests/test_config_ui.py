@@ -76,7 +76,7 @@ class ConfigUiTests(unittest.TestCase):
 
     def test_unified_line_processing_is_available_but_crop_controls_are_not(self):
         from neocr.pipeline_editor import PipelineDialog
-        self.editor.pipeline_sections_data['unified'] = {'unified': 'easyocr'}
+        self.editor.pipeline_sections_data['unified'] = {'unified': 'glens'}
         dialog = PipelineDialog(self.editor, 'unified')
         self.assertTrue(dialog.supported('reorder_text'))
         self.assertTrue(dialog.supported('furigana_filter'))

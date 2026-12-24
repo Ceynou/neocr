@@ -9,7 +9,8 @@ description = "Multi-service, multi-platform optical character recognition"
 readme = "README.md"
 requires-python = ">=3.11"
 authors = [
-    {name = "AuroraWright", email = "fallingluma@gmail.com"}
+    {name = "AuroraWright", email = "fallingluma@gmail.com"},
+    {name = "Ceynou"},
 ]
 license = "GPL-3.0-only"
 license-files = [
@@ -41,7 +42,8 @@ dependencies = [
     "jaconv",
     "loguru",
     "numpy",
-    "Pillow>=10.0.0",
+    "Pillow>=11.3.0",
+    "pillow-jxl-plugin",
     "pynputfix",
     "websockets>=14.0",
     "desktop-notifier>=6.1.0",
@@ -65,44 +67,24 @@ faster-png = [
 ]
 
 # In-housed engines (previously external dependencies)
-manga-ocr = [
-    "torch",
-    "transformers>=4.57,<6",
-    "jaconv",
-    "fugashi",
-    "unidic-lite"
-]
-
-manga-ocr-mobile = ["ai-edge-litert", "tokenizers"]
+manga-ocr-charspot = ["onnxruntime"]
+manga-ocr-ar = ["torch", "safetensors"]
+manga-text-mask = ["torch", "safetensors", "opencv-python-headless"]
 ppocr-v6 = ["onnxruntime", "opencv-python-headless", "pyclipper"]
-paddleocr-vl-manga = ["torch", "transformers>=5.16,<6", "peft>=0.20", "safetensors"]
-hayai-onnx = ["onnxruntime", "tokenizers"]
-
-ctd = [
-    "torch",
-    "torchvision",
-    "scipy",
-    "pyclipper",
-    "shapely",
-    "opencv-python-headless"
-]
+paddleocr-vl-manga = ["torch", "transformers>=5.16,<6", "safetensors"]
+# `backend = ncnn` for models with their own extra: any GPU with a Vulkan
+# driver, e.g. AMD without ROCm. pnnx and onnx are only used to convert a model.
+ncnn = ["ncnn>=1.0.20261020", "pnnx>=20261020", "onnx"]
 
 meiki = [
     "onnxruntime"
 ]
 
-ndl = [
-    "onnxruntime",
-    "pyyaml",
-    "lxml",
-    "networkx",
-    "tqdm"
-]
-
 # New engine families
 hayai = [
     "torch",
-    "transformers>=4.57,<6"
+    "safetensors",
+    "tokenizers"
 ]
 
 baberu = [
@@ -111,32 +93,14 @@ baberu = [
     "safetensors"
 ]
 
-yomitoku = [
-    "torch",
-    "torchvision",
-    "timm",
-    "omegaconf",
-    "opencv-python-headless",
-    "pyclipper",
-    "shapely"
-]
-
 detect-ultralytics = [
     "ultralytics>=8.4.43"
 ]
 
-koharu = [
-    "rfdetr",
-    "safetensors"
-]
-
-easyocr = [
-    "easyocr"
-]
-
-rapidocr = [
-    "rapidocr>=3.4.0",
-    "onnxruntime"
+# hayai_seg, and AnimeText's ONNX variant without Ultralytics
+detect-onnx = [
+    "onnxruntime",
+    "opencv-python-headless"
 ]
 
 winocr = [
@@ -171,9 +135,9 @@ binary = [
 ]
 
 [project.urls]
-Repository = "https://github.com/AuroraWright/neocr"
-Issues = "https://github.com/AuroraWright/neocr/issues"
-Download = "https://github.com/AuroraWright/neocr/releases"
+Repository = "https://github.com/Ceynou/neocr"
+Issues = "https://github.com/Ceynou/neocr/issues"
+Download = "https://github.com/Ceynou/neocr/releases"
 Sponsor = "https://github.com/sponsors/AuroraWright"
 
 [project.scripts]
@@ -193,8 +157,4 @@ include = ["neocr*"]
 [tool.setuptools.package-data]
 neocr = [
     "data/*",
-    "engines/_data/*",
-    "engines/_vendor/comic_text_detector/LICENSE",
-    "engines/_vendor/ndlocr_lite/LICENCE",
-    "engines/_vendor/yomitoku/resource/*",
 ]

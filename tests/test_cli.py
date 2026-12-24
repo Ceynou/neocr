@@ -19,9 +19,11 @@ class CliTests(unittest.TestCase):
                                    capture_output=True, text=True, timeout=20,
                                    env={**os.environ, 'HF_HUB_OFFLINE': '1', 'TRANSFORMERS_OFFLINE': '1'})
         self.assertEqual(completed.returncode, 0, completed.stderr)
-        self.assertIn('shadowb', completed.stdout)
+        for name in ('hayai_seg', 'manga_ocr_ar', 'manga_text_mask'):
+            self.assertIn(name, completed.stdout)
         self.assertIn('ppocr_v6_det', completed.stdout)
-        self.assertNotIn('lordtrilink', completed.stdout)
+        for name in ('lordtrilink', 'yomitoku', 'shadowb', 'koharu', 'manga_ocr_nar'):
+            self.assertNotIn(name, completed.stdout)
         self.assertNotIn('Loading model', completed.stderr)
 
     @unittest.skipUnless(os.environ.get('NEOCR_MODEL_TESTS') == '1' and sys.platform == 'linux',
@@ -45,7 +47,7 @@ class CliTests(unittest.TestCase):
                             break
                         await asyncio.sleep(.1)
                     await client.send(json.dumps({'type': 'ocr', 'image': base64.b64encode(image.getvalue()).decode(),
-                                                  'pipeline': 'ppocr_v6_det+ppocr_v6_rec', 'unified': 'easyocr'}))
+                                                  'pipeline': 'ppocr_v6_det+ppocr_v6_rec', 'unified': 'glens'}))
                     replies = [json.loads(await client.recv()), json.loads(await client.recv())]
                     self.assertEqual({reply['type'] for reply in replies}, {'ack', 'error'})
                     await client.send(image.getvalue())

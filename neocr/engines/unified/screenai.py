@@ -38,6 +38,24 @@ except ImportError:
     ctypes = None
     MessageToDict = None
 
+LIBRARY_NAME = 'chrome_screen_ai.dll' if sys.platform == 'win32' else 'libchromescreenai.so'
+
+
+def cipd_platforms(system=None, machine=None):
+    """(platform of the CIPD client, name of the Screen AI package) for a computer.
+
+    Google publishes linux (x86-64 only), mac-amd64, mac-arm64, windows-386 and
+    windows-amd64; the package name is None elsewhere.
+    """
+    system = (system or platform.system()).lower()
+    machine = (machine or platform.machine()).lower()
+    system = {'darwin': 'mac'}.get(system, system)
+    arch = {'x86_64': 'amd64', 'aarch64': 'arm64', 'x86': '386', 'i386': '386', 'i686': '386'}.get(machine, machine)
+    client = f'{system}-{arch}'
+    package = 'linux' if client == 'linux-amd64' else client
+    published = ('linux', 'mac-amd64', 'mac-arm64', 'windows-386', 'windows-amd64')
+    return client, package if package in published else None
+
 
 class ChromeScreenAIEngine(BaseUnifiedEngine):
     name = 'screenai'
@@ -51,6 +69,8 @@ class ChromeScreenAIEngine(BaseUnifiedEngine):
     requirements = ['protobuf']
     model_url = 'https://chrome-infra-packages.appspot.com/p/chromium/third_party/screen-ai'
     SETTING_OVERRIDES = ['language', 'normalization_nfkc', 'normalization_cjk_spaces', 'normalization_strip_control', 'regex_filter']
+    # It returns Japanese ruby as lines and often splits a balloon into its columns.
+    RECOMMENDED_PROCESSING = {'furigana_filter': True, 'merge_close_paragraphs': True}
     capabilities = EngineCapabilities(
         symbols=True,
         symbol_bounding_boxes=True,
@@ -115,9 +135,8 @@ class ChromeScreenAIEngine(BaseUnifiedEngine):
         self.get_file_content = get_file_content
         self.SkBitmap = SkBitmap
 
-        dll_name = 'chrome_screen_ai.dll' if sys.platform == 'win32' else 'libchromescreenai.so'
         dll_mode = os.RTLD_LAZY if hasattr(os, 'RTLD_LAZY') else ctypes.DEFAULT_MODE
-        self.screen_ai = ctypes.CDLL(str(self.model_dir / dll_name), mode=dll_mode)
+        self.screen_ai = ctypes.CDLL(str(self.model_dir / LIBRARY_NAME), mode=dll_mode)
         self.screen_ai.SetFileContentFunctions.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
         self.screen_ai.InitOCRUsingCallback.restype = ctypes.c_bool
         self.screen_ai.SetOCRLightMode.argtypes = [ctypes.c_bool]
@@ -136,11 +155,11 @@ class ChromeScreenAIEngine(BaseUnifiedEngine):
         logger.info('Chrome Screen AI ready')
 
     def _download_files_if_needed(self):
-        if self.model_dir.exists():
+        if (self.model_dir / LIBRARY_NAME).is_file():
             return True
         from ..models import downloads_disabled
         if downloads_disabled():
-            logger.warning(f'Chrome Screen AI resources are not cached: {self.model_dir}; model downloads are disabled')
+            logger.warning(f'Chrome Screen AI resources are not cached: {self.model_dir}. Set allow_model_downloads = true to download them (about 100 MB)')
             return False
 
         import subprocess
@@ -149,19 +168,11 @@ class ChromeScreenAIEngine(BaseUnifiedEngine):
         target_path = self.model_dir.parent
         logger.info(f'Downloading screen AI files to {target_path}')
 
-        os_name = platform.system().lower()
-        arch = platform.machine().lower()
-        if os_name == 'darwin':
-            os_name = 'mac'
-        if arch in ('x86_64', 'amd64'):
-            arch = 'amd64'
-        elif arch in ('aarch64', 'arm64'):
-            arch = 'arm64'
-        elif arch in ('x86', 'i386', 'i686'):
-            arch = '386'
-
-        cipd_platform = f'{os_name}-{arch}'
-        package_name = f'chromium/third_party/screen-ai/{cipd_platform}'
+        cipd_platform, package = cipd_platforms()
+        if not package:
+            logger.warning(f'Google does not publish Chrome Screen AI for {cipd_platform}')
+            return False
+        package_name = f'chromium/third_party/screen-ai/{package}'
         ensure_content = f'{package_name} latest\n'
 
         with tempfile.TemporaryDirectory() as temp_dir:

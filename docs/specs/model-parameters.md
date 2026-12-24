@@ -28,8 +28,8 @@ x=.425). These are author reference points, not universal accuracy guarantees.
 
 Model recommendations have evidence and may differ by backend. Hayai's cached
 card now recommends greedy Japanese decoding, not four beams. PP-OCRv6 manga
-specifies DB thresholds .15/.25 and unclip 1.4. ShadowB specifies 1280 input,
-.25 confidence, .7 IoU where applicable, and retina masks.
+specifies DB thresholds .15/.25 and unclip 1.5. Hayai segmentation specifies
+.25 confidence and .7 IoU.
 
 The model catalog distinguishes native output from inferred grouping,
 orientation, and synthetic legacy reader containers. It records missing cards

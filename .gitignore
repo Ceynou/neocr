@@ -30,4 +30,5 @@ test_ocr/
 
 # venv
 .venv/
-.opencode/\nopencode.json
+
+ground_truth/

@@ -3,9 +3,9 @@ Base classes and capability detection for neocr engines.
 
 Engines do NOT have to inherit from anything: the registry discovers them
 by duck-typing on method presence (`detect_bboxes`, `recognize_texts`,
-`read_full_image`). `BaseDetector`, `BaseRecognizer`, `BaseUnifiedEngine`
-and `BaseEngine` are provided as optional blueprints / documentation for
-contributors.
+`mask_texts`, `read_full_image`). `BaseDetector`, `BaseRecognizer`,
+`BaseMasker`, `BaseUnifiedEngine` and `BaseEngine` are provided as optional
+blueprints / documentation for contributors.
 """
 
 import platform
@@ -138,6 +138,7 @@ def resolve_params(engine_class, config: Optional[dict] = None) -> dict:
 # Method names used for duck-typing contracts
 DETECTOR_METHOD = 'detect_bboxes'
 RECOGNIZER_METHOD = 'recognize_texts'
+MASKER_METHOD = 'mask_texts'
 UNIFIED_METHOD = 'read_full_image'
 
 # Optional capability methods on detectors
@@ -252,6 +253,21 @@ class BaseRecognizer(BaseEngine):
         raise NotImplementedError
 
 
+class BaseMasker(BaseEngine):
+    """
+    Blueprint for text mask engines.
+
+    Contract (duck-typed, no inheritance required):
+      mask_texts(crops) -> list of boolean arrays
+
+    `crops` are PIL images, each around one block of text; every mask has its
+    crop's height and width and is True on the lettering.
+    """
+
+    def mask_texts(self, crops):
+        raise NotImplementedError
+
+
 class BaseUnifiedEngine(BaseEngine):
     """
     Blueprint for unified engines performing detection+recognition in a
@@ -268,7 +284,7 @@ class BaseUnifiedEngine(BaseEngine):
 def get_engine_kind(engine_class) -> Optional[str]:
     """
     Inspect a class and return its engine kind based on method presence:
-    'detector', 'recognizer', 'unified', or None. A single class can
+    'detector', 'recognizer', 'masker', 'unified', or None. A single class can
     implement several contracts; the first match in the order below wins
     for registry lists, and all implemented contracts are recorded.
     """
@@ -278,6 +294,8 @@ def get_engine_kind(engine_class) -> Optional[str]:
         return 'detector'
     if hasattr(engine_class, RECOGNIZER_METHOD):
         return 'recognizer'
+    if hasattr(engine_class, MASKER_METHOD):
+        return 'masker'
     return None
 
 
@@ -288,6 +306,8 @@ def get_engine_kinds(engine_class) -> List[str]:
         kinds.append('detector')
     if hasattr(engine_class, RECOGNIZER_METHOD):
         kinds.append('recognizer')
+    if hasattr(engine_class, MASKER_METHOD):
+        kinds.append('masker')
     if hasattr(engine_class, UNIFIED_METHOD):
         kinds.append('unified')
     return kinds

@@ -30,7 +30,7 @@ from .state import State, state
 from .pipeline.pipeline import build_pipeline
 from .pipeline.data_types import OcrResult
 from .pipeline.settings import Settings, merge_settings
-from .engines.registry import AVAILABLE_DETECTORS, AVAILABLE_RECOGNIZERS, AVAILABLE_UNIFIED
+from .engines.registry import AVAILABLE_DETECTORS, AVAILABLE_MASKERS, AVAILABLE_RECOGNIZERS, AVAILABLE_UNIFIED
 from .inputs.clipboard import ClipboardThread
 from .inputs.directory import DirectoryWatcher
 from .inputs.error import exit_with_error
@@ -40,6 +40,7 @@ from .inputs.unixsocket import start_unix_socket_server
 from .inputs.wayland_clipboard import WaylandClipboardThread
 from .inputs.websocket_server import WebsocketServerThread, set_active_engine_config
 from .processing.handlers import StateHandlers, _sync_active_engine_config
+from .processing.lookahead import Job, LookAhead
 from .processing.output import AutopauseTimer, OutputResult
 
 is_wayland = sys.platform == 'linux' and 'wayland' in os.environ.get('XDG_SESSION_TYPE', '')
@@ -62,6 +63,37 @@ def ensure_macos_permissions():
         result = subprocess.run(command, shell=True, capture_output=True)
         if result.returncode != 0:
             exit_with_error(f'{name} permission is required. Please grant it in System Settings.')
+
+
+def convert_ncnn(names):
+    """Convert engines one at a time, so that only one model is ever in memory."""
+    import gc
+    from .engines.registry import AVAILABLE_DETECTORS, AVAILABLE_MASKERS, AVAILABLE_RECOGNIZERS, AVAILABLE_UNIFIED
+    from .pipeline.base import params_schema
+    from .pipeline_manager import PipelineManager
+    engines = {**AVAILABLE_DETECTORS, **AVAILABLE_RECOGNIZERS, **AVAILABLE_MASKERS, **AVAILABLE_UNIFIED}
+    supported = {name: cls for name, cls in engines.items()
+                 if any(param.name == 'backend' and param.choices and 'ncnn' in param.choices.values for param in params_schema(cls))}
+    if not names:
+        print('Engines that can run on a Vulkan GPU: ' + ', '.join(sorted(supported)))
+        return
+    unknown = set(names) - set(supported)
+    if unknown:
+        exit_with_error(f'No ncnn conversion for {", ".join(sorted(unknown))}. Supported: {", ".join(sorted(supported))}')
+    manager, failed = PipelineManager(), []
+    for name in names:
+        try:
+            engine = supported[name]({**manager.engine_config(supported[name]), 'backend': 'ncnn'})
+            if not getattr(engine, 'available', False):
+                raise RuntimeError('its dependencies are missing')
+            del engine
+            print(f'{name}: ready, set "backend = ncnn" in its parameters to use it')
+        except Exception as error:
+            failed.append(name)
+            print(f'{name}: {error}')
+        gc.collect()
+    if failed:
+        exit_with_error(f'Not converted: {", ".join(failed)}')
 
 
 def list_engines(strict: bool = False):
@@ -91,6 +123,7 @@ def list_engines(strict: bool = False):
     show('unified', AVAILABLE_UNIFIED)
     show('detector', AVAILABLE_DETECTORS)
     show('recognizer', AVAILABLE_RECOGNIZERS)
+    show('text mask', AVAILABLE_MASKERS)
     if missing:
         print(f'\nEngines missing a PARAMS schema: {", ".join(missing)}')
         if strict:
@@ -178,10 +211,49 @@ def request_settings_layer(request):
     """Layerable settings carried by a websocket request (validated later)."""
     layer = {}
     for key, value in (request or {}).items():
-        if key in ('type', 'image', 'pipeline', 'detector', 'recognizer', 'unified', 'engine', 'region_detector', 'action'):
+        if key in ('type', 'image', 'pipeline', 'detector', 'recognizer', 'unified', 'engine', 'region_detector', 'action',
+                   'id', 'reply'):
             continue
         layer[key] = value
     return layer
+
+
+def resolve_image(item):
+    """The job for one entry of the image queue: its pipeline and settings, or an error."""
+    image, is_screen_capture, properties, *request = item
+    job = Job(image, is_screen_capture, properties, reply=(request[0] or {}).get('reply') if request else None)
+    try:
+        if job.cancelled:
+            return job
+        if request:
+            job.pipeline = get_or_build_request_pipeline(request[0] or {})
+            if job.pipeline is None or not job.pipeline.available:
+                job.error = 'Requested pipeline is not available; check the server model/dependency log.'
+                return job
+            job.settings = _merge_request_settings(job.pipeline, request[0])
+        elif not is_screen_capture:
+            job.pipeline = state.engine_instances[state.engine_index]
+        if job.settings is None:
+            job.settings = _override_settings(job.pipeline)
+    except Exception as error:
+        job.error = str(error)
+    return job
+
+
+def _override_settings(pipeline=None):
+    """The active or given pipeline's settings under command-line overrides; None without overrides."""
+    overrides = config.processing_overrides()
+    if not overrides:
+        return None
+    pipeline = pipeline or state.engine_instances[state.engine_index]
+    return merge_settings(recommendations=pipeline.settings.values, request_layer=overrides)
+
+
+def _report_error(message, reply=None):
+    if reply is not None:
+        reply.send({'type': 'error', 'message': message})
+    elif state.websocket_server_thread:
+        state.websocket_server_thread.send_text(json.dumps({'type': 'error', 'message': message}))
 
 
 def user_input_thread_run():
@@ -244,6 +316,9 @@ def run():
         state.tray_result_queue = multiprocessing.Queue()
         state.tray_command_queue = multiprocessing.Queue()
 
+    if config.get_general('convert_ncnn') is not None:
+        convert_ncnn(config.get_general('convert_ncnn'))
+        return
     if config.get_general('list_engines'):
         list_engines(strict=bool(config.get_general('strict')))
         return
@@ -535,74 +610,60 @@ def run():
     if not state.terminated.is_set():
         logger.opt(colors=True).info(f"Reading from {' and '.join(read_from_readable)}, writing to {write_to_readable} using <cyan>{engine_instances[state.engine_index].readable_name}</>{' (paused)' if state.paused.is_set() else ''}")
 
+    lookahead = LookAhead(resolve_image) if process_queue else None
+    if lookahead:
+        lookahead.start()
+    job = None
     while not state.terminated.is_set():
-        img = None
         skip_waiting = False
         filter_text = False
-        auto_pause = True
         notify = False
-        request_config = None
-        request_settings = None
 
-        if process_queue:
-            try:
-                item = state.image_queue.get_nowait()
-                if len(item) == 4:
-                    img, is_screen_capture, screen_capture_properties, request = item
-                    pipeline = get_or_build_request_pipeline(request or {})
-                    if pipeline is None or not pipeline.available:
-                        logger.warning('Ignoring request: requested engine configuration is not available')
-                        if state.websocket_server_thread:
-                            state.websocket_server_thread.send_text(json.dumps({'type': 'error', 'message': 'Requested pipeline is not available; check the server model/dependency log.'}))
-                        continue
-                    request_config = pipeline
-                    request_settings_obj = _merge_request_settings(pipeline, request)
-                    if request_settings_obj is not None:
-                        request_settings = request_settings_obj
-                else:
-                    img, is_screen_capture, screen_capture_properties = item
-                if not state.screen_capture_periodic and is_screen_capture:
-                    filter_text = True
-                if is_screen_capture:
-                    auto_pause = False
-                notify = True
-            except queue.Empty:
-                pass
-            except Exception as error:
-                logger.warning(f'Cannot process OCR request: {error}')
-                if state.websocket_server_thread:
-                    state.websocket_server_thread.send_text(json.dumps({'type': 'error', 'message': str(error)}))
+        if job is None and lookahead:
+            job = lookahead.next()
+        if job is not None and job.cancelled:
+            job = None
+            continue
+        if job is not None:
+            if job.error is not None:
+                logger.warning(f'Cannot process OCR request: {job.error}')
+                _report_error(job.error, job.reply)
+                job = None
                 continue
-
-        if img is None and state.screen_capture_periodic:
+            filter_text = job.is_screen_capture and not state.screen_capture_periodic
+            notify = True
+        elif state.screen_capture_periodic:
             if (not state.paused.is_set()) and (time.monotonic() - last_screenshot_time) > screen_capture_delay_seconds:
                 if state.periodic_screenshot_queue.empty() and state.screenshot_request_queue.empty():
                     state.screenshot_request_queue.put(False)
                 try:
-                    img, screen_capture_properties = state.periodic_screenshot_queue.get(timeout=0.5)
+                    image, properties = state.periodic_screenshot_queue.get(timeout=0.5)
+                    job = Job(image, screen_capture_properties=properties)
                     filter_text = True
                     last_screenshot_time = time.monotonic()
                 except queue.Empty:
                     skip_waiting = True
 
-        if img is not None:
+        if job is not None:
             try:
-                if request_settings is None and config.processing_overrides():
-                    active = request_config or state.engine_instances[state.engine_index]
-                    request_settings = merge_settings(recommendations=active.settings.values,
-                                                      request_layer=config.processing_overrides())
-                processed = state.output_result(img, screen_capture_properties, filter_text, auto_pause, notify,
-                                               request_config=request_config, request_settings=request_settings)
-                if isinstance(img, Path) and delete_images and processed:
-                    Path.unlink(img)
+                processed = state.output_result(job.image, job.screen_capture_properties, filter_text,
+                                               not job.is_screen_capture, notify, request_config=job.pipeline,
+                                               request_settings=job.settings or _override_settings(job.pipeline),
+                                               page=job.page, reply=job.reply)
+                if isinstance(job.image, Path) and delete_images and processed:
+                    Path.unlink(job.image)
             except Exception as error:
                 logger.warning(f'Could not produce OCR output: {error}')
-                if state.websocket_server_thread:
-                    state.websocket_server_thread.send_text(json.dumps({'type': 'error', 'message': str(error)}))
+                _report_error(str(error), job.reply)
+            job = None
+        elif not skip_waiting:
+            if lookahead:
+                job = lookahead.next(timeout=.1 if state.screen_capture_periodic else .5)
+            else:
+                time.sleep(0.1)
 
-        if img is None and not skip_waiting:
-            time.sleep(0.1)
-
+    if lookahead:
+        lookahead.join()
     state.output_result.second_pass_thread.stop()
     if state.auto_pause_handler:
         state.auto_pause_handler.stop()

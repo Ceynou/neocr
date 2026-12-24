@@ -14,7 +14,7 @@ class DirectoryWatcher(threading.Thread):
         self.delay_seconds = config.get_general('delay_seconds')
         self.skip_existing = config.get_general('skip_existing_images')
         self.last_update = time.monotonic()
-        self.allowed_extensions = ('.png', '.jpg', '.jpeg', '.bmp', '.gif', '.webp')
+        self.allowed_extensions = ('.png', '.jpg', '.jpeg', '.bmp', '.gif', '.webp', '.avif', '.jxl')
 
     def get_path_key(self, path):
         return path, path.lstat().st_mtime

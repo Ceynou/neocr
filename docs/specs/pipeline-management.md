@@ -10,10 +10,8 @@ engines = reader
 allow_model_downloads = false
 
 [pipeline.reader]
-detector = shadowb
+detector = animetext
 recognizer = hayai
-recognizer.backend = onnx
-recognizer.precision = fp32
 preload = true
 ```
 
@@ -30,7 +28,46 @@ pipeline Output group chooses text versus JSON and text separators.
 Language changes on a request initialize a separately cached engine instance;
 they do not relabel or mutate an already-loaded engine's language.
 
+## Queued WebSocket Requests
+
+Requests are queued without limit and read in order, so a client should send
+the next images without waiting: only then can the next page be prepared while
+this one is read. An `ocr` frame may carry an `id` (string or number):
+
+```json
+{"type": "ocr", "id": 7, "image": "<base64>", "output_format": "json"}
+```
+
+Processing settings may be added to the frame. `"layout_masks": false` leaves out
+the pixel masks, which are several MB per page.
+
+Its acknowledgement and its answer carry the same `id`, and the answer goes
+only to the client that asked. Every accepted request gets exactly one answer:
+the OCR result, or `{"id": 7, "type": "error", "message": "..."}`. If the
+client disconnects, its waiting requests are dropped. The `config` reply has
+`"request_ids": true` when the server supports this. Requests without an `id`
+are answered to every connected client, as before.
+
 ## Model Roles
+
+An optional `aligner` stage is a recognizer returning character boxes
+(`manga_ocr_charspot`, `meiki`). With `recognition_unit = block` it reads the
+block crops a recognizer without character boxes read, and its boxes place that
+recognizer's text on the detected lines. It requires a line detector and is
+never used for line-by-line recognition.
+
+An optional `masker` stage (`manga_text_mask`) returns the text pixels of each
+crop. They are exported as a page mask; with `mask_crops` the recognizer sees
+the crops without their artwork.
+
+## Stages Running Together
+
+A page is prepared (decoding, detection, grouping, cropping) and then read
+(recognition, alignment, assembly). While one page is read, a look-ahead
+thread prepares the next, at most one ahead; screen captures are not prepared
+early. Independent stages of a page run side by side: line and region
+detectors, recognizer and aligner or masker. Engines that are not thread-safe
+run in turn. Output stays in request order.
 
 Native region detectors supply region boxes and optional masks/classes. Native
 line detectors supply line geometry. Crop recognizers do not thereby acquire

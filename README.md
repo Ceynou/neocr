@@ -1,5 +1,5 @@
 <div align="center">
-<img alt="" src="https://raw.githubusercontent.com/AuroraWright/neocr/refs/heads/master/neocr/data/icon.png" height="128" style="border-radius: 100%;">
+<img alt="" src="https://raw.githubusercontent.com/Ceynou/neocr/refs/heads/master/neocr/data/icon.png" height="128" style="border-radius: 100%;">
 <h1>neocr</h1>
 </div>
 
@@ -17,7 +17,7 @@ https://github.com/user-attachments/assets/f061854d-d20f-43e8-8c96-af5a0ea26f43
 
 ## Installation/basic usage (easy Windows/macOS packages)
 
-Easy to install Windows and macOS packages can be downloaded [here](https://github.com/AuroraWright/neocr/releases).
+Easy to install Windows and macOS packages can be downloaded [here](https://github.com/Ceynou/neocr/releases).
 - On Windows, just extract the zip anywhere and double click on "neocr".
 - On macOS, just double click on the dmg and drag the neocr app to the Application folder, like most macOS apps. You will be asked to grant two permissions to neocr the first time it starts (Accessibility and Screen Capture), just follow the prompts to do so.
 - A "Log Viewer" window will shop up, showing information messages. A tray icon in the macOS menu bar/Windows task bar will show up. You can close the log viewer if you want.
@@ -61,7 +61,7 @@ All command-line options and their descriptions can be viewed with: `neocr -h`.
 ## Manual configuration
 
 The configuration file is stored in `~/.config/neocr_config.ini` on Linux/macOS, or `C:\Users\yourusername\.config\neocr_config.ini` on Windows.\
-A sample config file is available at: [neocr_config.ini](https://raw.githubusercontent.com/AuroraWright/neocr/master/neocr_config.ini)
+A sample config file is available at: [neocr_config.ini](https://raw.githubusercontent.com/Ceynou/neocr/master/neocr_config.ini)
 
 ## Notes about Linux support
 
@@ -86,38 +86,42 @@ Then launch neocr with: `PYNPUT_BACKEND_KEYBOARD=uinput neocr -r screencapture` 
 Text detectors and recognizers can be paired, while unified engines use a full-image pass. Run `neocr --list-engines` for native capabilities, parameter defaults and documentation evidence. Model files are loaded from the cache by default; missing files are reported rather than downloaded unless you explicitly enable model downloads. See the [audited model catalog](docs/models.md) for model limitations, recommendations and tested runtimes.
 
 ### Local
-- Chrome Screen AI - **Recommended** - Possibly the best local engine to date. Setup will be done automatically, but you can also manually download the zip for your operating system from [this link](https://chrome-infra-packages.appspot.com/p/chromium/third_party/screen-ai) and extract it to the `C:/Users/yourusername/.config/screen_ai` folder (Windows) or the `~/.config/screen_ai` folder (macOS/Linux). → Terminal: install with `pip install "neocr[screenai]"`, key: `j`
+- Chrome Screen AI (`screenai`) - Google's local OCR from Chrome: fast on the CPU, many scripts, with a box for each character. On manga it is far less accurate than the `ppocr_v6` pair (see [docs/evaluation.md](docs/evaluation.md)). With `allow_model_downloads = true` the first use downloads about 100 MB for Windows, macOS or Linux (x86-64); you can also extract the zip for your system from [this link](https://chrome-infra-packages.appspot.com/p/chromium/third_party/screen-ai) to `C:/Users/yourusername/.config/screen_ai` (Windows) or `~/.config/screen_ai` (macOS/Linux). → Terminal: install with `pip install "neocr[screenai]"`, key: `j`
 - OneOCR - **Windows 10/11 only - Recommended** - One of the best local engines to date. On Windows 11, setup will be done automatically if you have Snipping Tool from the Microsoft Store (it's installed by default). On Windows 10 you need to copy 3 system files from Windows 11 to use it, refer to the readme [here](https://github.com/AuroraWright/oneocr). It can also be used by installing oneocr on a Windows virtual machine and running the server there (`oneocr_serve`) and specifying the IP address of the Windows VM/machine in the config file. → Terminal: install with `pip install "neocr[oneocr]"`, key: `z`
 - Apple Live Text (VisionKit framework) - **macOS only - Recommended** - One of the best local engines to date. It should be the same as Vision except that in Sonoma Apple added vertical text reading. → Terminal key: `d`
 - Apple Vision framework - **macOS only** - Older version of Live Text. → Terminal key: `a`
-- NDLOCR-Lite - An engine from the Japanese National Diet Library's Lab, mostly suited to documents and book scans, with XML-based reading order. → Terminal: install with `pip install "neocr[ndl]"`, key: `h`
 
 ### Local detectors (pair with any recognizer)
-- [Comic Text Detector](https://github.com/kha-white/comic-text-detector) (`ctd`) - **Recommended for manga** - Block/line detection with text masks and mokuro-style line rectification; pair it with Manga OCR to reproduce the classic segmented pipeline. → install with `pip install "neocr[ctd]"`
 - [meiki.text.detect](https://huggingface.co/rtr46/meiki.text.detect.v0) (`meiki`) - Low-latency text detection tuned for Japanese video games. → install with `pip install "neocr[meiki]"`
-- [AnimeText_yolo](https://huggingface.co/deepghs/AnimeText_yolo) (`animetext`) - YOLO12 text-block detectors, five sizes (n/s/m/l/x). → install with `pip install "neocr[detect-ultralytics]"`
-- [YomiToku DBNet](https://huggingface.co/KotaroKinoshita/yomitoku-text-detector-dbnet-open-beta) (`yomitoku_dbnet`) - Scene text detection for Japanese documents. → install with `pip install "neocr[yomitoku]"`
-- `yomitoku_dbnet_v2_1`: the newer DBNet checkpoint, loaded strictly without falling back to the old model.
-- `ppocr_v6_det`: Kellenok's manga-tuned PP-OCRv6 tiny line detector (ONNX FP32/FP16). Install with `pip install "neocr[ppocr-v6]"`.
-- `shadowb`: YOLO26s masks and boxes for `frame`, `text`, and `balloon`. All classes are exported, but only text is recognized. Install with `pip install "neocr[detect-ultralytics]"`.
-- NDL DEIM (`ndl_deim`) - The NDLOCR-Lite detector, with 17 layout classes and character-count hints for the cascade recognizer. → install with `pip install "neocr[ndl]"`
-- [KoharuLayout](https://huggingface.co/mayocream/koharu-layout-rfdetr-seg-2xl-1152) (`koharu`) - Manga layout analysis with instance masks (text/onomatopoeia/bubble/panel). → install with `pip install "neocr[koharu]"`
+- [AnimeText_yolo](https://huggingface.co/deepghs/AnimeText_yolo) (`animetext`) - YOLO12 text-block detectors, five sizes (n/s/m/l/x). `m` at 640 px is the default: as `region_detector` it halved the block errors of the PP-OCRv6 pair on the local ground truth. → install with `pip install "neocr[detect-onnx]"`, or `pip install "neocr[detect-ultralytics]"` for `variant = pt`
+- `ppocr_v6_det`: Kellenok's manga-tuned PP-OCRv6 tiny line detector (v0.3 by default; `version` selects v0.2 or v0.1). With `ppocr_v6_rec`, and `animetext` as `region_detector`, it reads the 12 annotated pages at a native-line CER of 0.085 (see [docs/evaluation.md](docs/evaluation.md)). Install with `pip install "neocr[ppocr-v6]"`.
+- [Hayai YOLO26m segmentation](https://huggingface.co/JustANormalTinkerer/hayai-yolo26m-segmentation-better) (`hayai_seg`) - Manga page layout with instance masks (text/onomatopoeia/bubble/panel). → install with `pip install "neocr[detect-onnx]"`
 
 ### Local recognizers (pair with any detector)
-- [Manga OCR](https://github.com/kha-white/manga-ocr) (`manga_ocr`) - **Recommended for Japanese** - Now in-housed (no external dependency). → install with `pip install "neocr[manga-ocr]"`
-- [Hayai OCR v2](https://huggingface.co/JustANormalTinkerer/hayai-ocr-v2) (`hayai`) - Fast multilingual (ja/zh/ko/en) crop reader that handles vertical text without rotation. → install with `pip install "neocr[hayai]"`
+- [Hayai OCR v2.7](https://huggingface.co/JustANormalTinkerer/hayai-ocr-v2.7-supernova) (`hayai`) - Multilingual (ja/zh/ko/en) crop reader that handles vertical text without rotation. → install with `pip install "neocr[hayai]"`
 - meiki.text.recognition (`meiki`) - Character-level recognition with bounding boxes; vertical model included. → install with `pip install "neocr[meiki]"`
-- NDL PARSEQ (`ndl_parseq`) - The NDLOCR-Lite cascade recognizer (30/50/100 character models). → install with `pip install "neocr[ndl]"`
-- [YomiToku PARSeq](https://huggingface.co/KotaroKinoshita/yomitoku-text-recognizer-parseq-open-beta) (`yomitoku_parseq`) - Scene text line recognition. → install with `pip install "neocr[yomitoku]"`
-- `ppocr_v6_rec`: Kellenok's Japanese/Chinese line recognizer (ONNX FP32/FP16), with CTC confidence. Install with `pip install "neocr[ppocr-v6]"`.
-- `manga_ocr_mobile`: bluolightning's Japanese LiteRT crop reader, with a separate encoder and cached decoder. Install with `pip install "neocr[manga-ocr-mobile]"`.
-- `paddleocr_vl_manga`: sorryhyun's Japanese manga/SFX reader, requiring the PaddleOCR-VL-1.6 base, LoRA adapter and fine-tuned vision tower. Install with `pip install "neocr[paddleocr-vl-manga]"`; this model is much heavier than the other crop readers.
-- Hayai's torch-free ONNX variant is available through `pip install "neocr[hayai-onnx]"` and the pipeline's `recognizer.backend = onnx` option.
+- `ppocr_v6_rec`: Kellenok's Japanese/Chinese line recognizer (v0.3 by default), with CTC confidence; reads under 0.5 are hidden by default, as in PaddleOCR. The most accurate line reader on the local ground truth and the fastest. Install with `pip install "neocr[ppocr-v6]"`.
+- [PaddleOCR-VL 1.8 manga](https://huggingface.co/sorryhyun/paddleocr-vl-1.8-manga-ft) (`paddleocr_vl_manga`) - sorryhyun's manga/SFX reader for Japanese, Korean and Chinese. Much heavier than the other crop readers. → install with `pip install "neocr[paddleocr-vl-manga]"`
+- [manga-ocr-charspot](https://huggingface.co/muscgab/manga-ocr-charspot) (`manga_ocr_charspot`) - Japanese text-box reader by character detection: per-character boxes and scores, learned reading order, ruby removed by the model, no decoder. `variant = base` (default), `small` or `nano`. Its character boxes also make it the `aligner` for block recognition. → install with `pip install "neocr[manga-ocr-charspot]"`
+- [manga-ocr-ar](https://huggingface.co/muscgab/manga-ocr-ar-experimental) (`manga_ocr_ar`) - experimental autoregressive Japanese text-box reader, branch `ns3-98k`. → install with `pip install "neocr[manga-ocr-ar]"`
+- AR emits the AnimeText-OCR placeholder sentence for crops without text; it is returned as no text by default (`drop_placeholder`). The muscgab models' weights are for non-commercial use; see their cards.
+
+### Text masks (optional third stage)
+- [manga-text-mask-birefnet](https://huggingface.co/muscgab/manga-text-mask-birefnet) (`manga_text_mask`) - Text pixels of each crop, set as `masker` of a pipeline. The mask is exported with the layout; `mask_crops = true` also hides the artwork from the recognizer, which did not improve accuracy on the local ground truth. → install with `pip install "neocr[manga-text-mask]"`
+
+### Vulkan (any GPU, including AMD without ROCm)
+
+`backend = ncnn` in the parameters of `animetext`, `hayai`, `hayai_seg`,
+`manga_ocr_ar`, `ppocr_v6_det` or `ppocr_v6_rec` runs the
+model on the GPU: `pip install "neocr[ncnn]"` besides the model's own extra. The first use
+converts the model once; `neocr --convert-ncnn ENGINE` does it ahead of time and
+`neocr --convert-ncnn` lists the engines. The text decoders of the readers
+stay on the CPU. `precision = fp16` (`variant` for PP-OCRv6) is faster still on
+many GPUs. On Linux a conversion that would leave less than 3 GB of memory free is stopped
+with an error. Timings are in [docs/evaluation.md](docs/evaluation.md).
 
 ### Local unified (other)
 - WinRT OCR: **Windows 10/11 only** - It can also be used by installing winocr on a Windows virtual machine and running the server there (`winocr_serve`) and specifying the IP address of the Windows VM/machine in the config file. → Terminal: install with `pip install "neocr[winocr]"`, key: `w`
-- [EasyOCR](https://github.com/JaidedAI/EasyOCR) → Terminal: install with `pip install "neocr[easyocr]"`, key: `e`
-- [RapidOCR](https://github.com/RapidAI/RapidOCR) → Terminal: install with `pip install "neocr[rapidocr]"`, key: `r`
 
 ### Cloud
 - Google Lens - **Recommended** - Arguably the best OCR engine to date. → Terminal: install with `pip install "neocr[lens]"`, key: `l`
@@ -130,20 +134,46 @@ Text detectors and recognizers can be paired, while unified engines use a full-i
 
 Any detector pairs with any recognizer; a pipeline is either a pair, a
 unified engine, or a cascade (`region_detector` + `detector` +
-`recognizer`, e.g. AnimeText YOLO regions → Comic Text Detector lines →
+`recognizer`, e.g. AnimeText YOLO regions → PP-OCRv6 lines →
 Hayai recognition). Define named pipelines in the config:
 
 ```ini
 [pipeline.manga]
-detector = ctd
-recognizer = manga_ocr
+region_detector = animetext
+detector = ppocr_v6_det
+recognizer = ppocr_v6_rec
 preload = true
 
 [pipeline.manga_x]
 region_detector = animetext
-detector = ctd
+detector = ppocr_v6_det
 recognizer = hayai
 normalization_nfkc = true
+```
+
+Text regions nested in another region of the same class (a balloon returned
+together with its own columns) are merged into their container by default
+(`region_contain_action = merge`, `region_contain_thresh = 0.8`); `drop` keeps
+only the higher-scored box and `keep` returns the detector output. IoU
+suppression misses these boxes, and score order cannot decide them because the
+inner fragment often scores higher. AnimeText's ONNX variant returns raw
+candidates; `region_nms = true` re-enables IoU suppression for it. The comictxt
+spellings are accepted too: `--set region.nms=true`,
+`--set region.contain_action=keep`.
+
+Line detectors without their own blocks group lines into balloons
+(`group_lines`, a port of Chimahon's line merger), and ruby is filtered with
+Chimahon's hybrid furigana rules. `recognition_unit = block` reads each block
+once instead of each line, which suits text-box readers, then places the text
+back on the lines: by the recognizer's character boxes, by an `aligner` stage
+(a character-box reader such as `manga_ocr_charspot`), or by line length:
+
+```ini
+[pipeline.manga_blocks]
+detector = ppocr_v6_det
+recognizer = manga_ocr_ar
+aligner = manga_ocr_charspot
+recognition_unit = block
 ```
 
 Processing is configured only on pipelines. There is no global Processing
@@ -156,12 +186,15 @@ restore processing recommendations.
 Pipelines not preloaded remain available on demand. Processing resolves as
 **model/pipeline recommendations < explicit pipeline overrides < request
 overrides**. Use dotted keys such as `detector.thresh = 0.15` or
-`recognizer.num_beams = 1` for model tuning scoped to one pipeline.
+`recognizer.batch_size = 4` for model tuning scoped to one pipeline.
 
 On explicit editor Save, old global processing keys are removed and the
 original configuration is backed up to `.before-pipeline-processing.bak`.
 The removed engines are not silently substituted; affected named pipelines
 must select a replacement. Cached weights are never deleted by migration.
+
+Block readings keep `block_text` and the alignment method in each paragraph's
+`detection_metadata`; its lines are still the detected lines.
 
 JSON keeps the existing `paragraphs` tree and adds `layout_regions`, including
 class labels/IDs, source, confidence, polygons, parent links, and losslessly
@@ -211,7 +244,7 @@ This uses code from/references these people/projects:
 - Viola for working on the Google Lens implementation (twice!) and helping with the pyobjc VisionKit code!
 - @rtr46 for contributing a big overhaul allowing for coordinate support and JSON output, and for the initial Chrome Screen AI implementation!
 - @bpwhelan for contributing code for other language support and for his ideas (like two pass processing) originally implemented in the Game Sentence Miner fork of neocr
-- @bropines for the Bing code ([Github issue](https://github.com/AuroraWright/neocr/issues/10))
+- @bropines for the Bing code
 - @ronaldoussoren for helping with the pyobjc VisionKit code
 - [Manga OCR](https://github.com/kha-white/manga-ocr) for inspiring and being the project neocr was originally derived from
 - [Mokuro](https://github.com/kha-white/mokuro) for the comic text detector integration code

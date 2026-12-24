@@ -227,6 +227,7 @@ class DetectionData:
     bounding_box: BoundingBox
     polygon: Optional[List[List[float]]] = None  # Pixel coordinates of the detection polygon, if available
     mask: Optional[np.ndarray] = None  # Binary/instance segmentation mask, if available
+    mask_origin: Optional[tuple] = None  # Image pixel of a cropped mask's upper-left corner; None: the mask covers the image
     class_label: Optional[str] = None  # Class of the detection, e.g. "text", "sfx", "bubble"
     class_index: Optional[int] = None  # Numeric class index, if the detector exposes classes
     confidence: Optional[float] = None  # Detection confidence, if available

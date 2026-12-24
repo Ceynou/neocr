@@ -27,9 +27,9 @@ name: "Build Mac binary"
           The extras to include.
           This is added as suffix to `pip install .`.
           If specified, make sure to include square brackets.
-          Optional model additions: manga-ocr-mobile, paddleocr-vl-manga, detect-ultralytics.
+          Optional model additions: manga-ocr-charspot, manga-ocr-ar, manga-text-mask, paddleocr-vl-manga, ncnn, detect-onnx, detect-ultralytics.
         type: string
-        default: "[faster-png,manga-ocr,ctd,meiki,ndl,hayai,hayai-onnx,ppocr-v6,yomitoku,easyocr,rapidocr,lens,screenai,gvision,azure]"
+        default: "[faster-png,manga-ocr-charspot,meiki,hayai,ppocr-v6,lens,screenai,gvision,azure]"
     
     secrets:
       apple-certificate-base64:

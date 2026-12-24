@@ -9,26 +9,45 @@ from loguru import logger
 from .config import config
 from .engines.registry import AVAILABLE_DETECTORS, AVAILABLE_RECOGNIZERS, AVAILABLE_UNIFIED, get_engine_class
 from .pipeline.pipeline import OcrPipeline, build_pipeline
-from .pipeline.settings import LAYERABLE_DEFAULTS, merge_settings, recommended_processing, validate_processing
+from .pipeline.settings import (
+    LAYERABLE_DEFAULTS, canonical_setting, merge_settings, recommended_processing, validate_processing,
+)
 
 _NAME_RE = re.compile(r'^[a-z0-9_]+$')
-_ROLES = ('region_detector', 'detector', 'recognizer', 'unified')
-REMOVED_ENGINES = {'lordtrilink': 'Use animetext or shadowb for text regions.',
-                   'manga_ocr_tflite': 'Use manga_ocr_mobile or manga_ocr.'}
+_ROLES = ('region_detector', 'detector', 'recognizer', 'aligner', 'masker', 'unified')  # `unified` stays last
+REMOVED_ENGINES = {
+    'lordtrilink': 'Use animetext or hayai_seg for text regions.',
+    'shadowb': 'Use animetext or hayai_seg for text regions.',
+    'koharu': 'It is replaced by hayai_seg.',
+    'yomitoku_dbnet': 'Use ppocr_v6_det for text lines.',
+    'yomitoku_parseq': 'Use ppocr_v6_rec for text lines.',
+    'manga_ocr': 'Use ppocr_v6_rec for text lines or hayai for balloons.',
+    'manga_ocr_nar': 'It is replaced by manga_ocr_ar.',
+    'manga_ocr_tflite': 'Use manga_ocr_charspot, a light reader for the CPU.',
+    'manga_ocr_mobile': 'Use manga_ocr_charspot, a light reader for the CPU.',
+    'hayai_nova': 'It is replaced by hayai; set recognizer.backend = ncnn to run it on the GPU.',
+    'manga_ocr_cpt': 'Use ppocr_v6_rec for text lines or hayai for balloons.',
+    'ctd': 'Use ppocr_v6_det for text lines, animetext for balloons or manga_text_mask for masks.',
+    'ndl_deim': 'Use ppocr_v6_det for text lines.',
+    'ndl_parseq': 'Use ppocr_v6_rec for text lines.',
+    'ndlocrlite': 'Use ppocr_v6_det+ppocr_v6_rec or screenai.',
+    'easyocr': 'Use screenai, which also reads many languages.',
+    'rapidocr': 'Use ppocr_v6_det+ppocr_v6_rec or screenai.',
+}
 
 
 class PipelineDescriptor:
     def __init__(self, name, detector=None, recognizer=None, unified=None, region_detector=None,
-                 settings=None, named=False, parameters=None):
+                 settings=None, named=False, parameters=None, aligner=None, masker=None):
         self.name = name
         self.detector, self.recognizer, self.unified = detector, recognizer, unified
-        self.region_detector = region_detector
+        self.region_detector, self.aligner, self.masker = region_detector, aligner, masker
         self.settings = settings or {}
         self.parameters = parameters or {}
         self.named = named
 
     def engine_classes(self):
-        if self.unified and any((self.region_detector, self.detector, self.recognizer)):
+        if self.unified and any(getattr(self, role) for role in _ROLES[:-1]):
             raise ValueError('A unified engine cannot be combined with other stages')
         if not self.unified and not self.recognizer:
             raise ValueError('A pipeline requires a recognizer or unified engine')
@@ -39,12 +58,16 @@ class PipelineDescriptor:
             name = getattr(self, role)
             if not name:
                 continue
-            cls = get_engine_class(name, 'detector' if role == 'region_detector' else role)
+            cls = get_engine_class(name, {'region_detector': 'detector', 'aligner': 'recognizer'}.get(role, role))
             if cls is None:
                 raise ValueError(f'Unknown or removed engine {name!r}. {REMOVED_ENGINES.get(name, "")}')
             classes[role] = cls
         if self.region_detector:
             OcrPipeline._validate_cascade(classes['region_detector'], classes['detector'])
+        if self.aligner:
+            OcrPipeline._validate_aligner(classes['aligner'], classes.get('detector'))
+        if self.masker:
+            OcrPipeline._validate_masker(classes.get('detector'))
         for role, parameters in self.parameters.items():
             if role not in classes:
                 raise ValueError(f'Parameters supplied for an unselected stage: {role}')
@@ -74,6 +97,8 @@ class PipelineDescriptor:
             capabilities = OcrPipeline._cascade_capabilities(classes['region_detector'], classes['detector'], classes['recognizer'])
         else:
             capabilities = OcrPipeline._merged_capabilities(classes.get('detector'), classes['recognizer'])
+        if self.masker:
+            capabilities.masks = True
         recognizer = classes.get('recognizer') or classes.get('unified')
         return {
             'name': self.name, 'readable_name': self.readable_name(), 'named': self.named,
@@ -92,7 +117,8 @@ class PipelineManager:
         self._lru = {}
         self._preloaded_names = set()
         self.errors = {}
-        self._lock = threading.RLock()
+        self._lock = threading.RLock()  # Guards the tables; never held while a model loads
+        self._building = {}             # One lock per pipeline being loaded
 
     def pipeline_sections(self):
         return self.config.pipeline_sections()
@@ -114,7 +140,7 @@ class PipelineManager:
             role, dot, parameter = key.partition('.')
             if dot and role in _ROLES:
                 parameters.setdefault(role, {})[parameter] = value
-            elif key in LAYERABLE_DEFAULTS or key == 'normalization':
+            elif canonical_setting(key) in LAYERABLE_DEFAULTS or key == 'normalization':
                 settings[key] = value
             else:
                 raise ValueError(f'{name}: {key!r} is not a pipeline setting')
@@ -128,8 +154,9 @@ class PipelineManager:
         section = self.pipeline_sections().get(name)
         if section is not None:
             return self.parse_section(name, section)
-        if name in REMOVED_ENGINES:
-            raise ValueError(f'{name} has been removed. {REMOVED_ENGINES[name]}')
+        for part in name.split('+'):
+            if part in REMOVED_ENGINES:
+                raise ValueError(f'{part} has been removed. {REMOVED_ENGINES[part]}')
         if name in AVAILABLE_UNIFIED:
             return PipelineDescriptor(name, unified=name)
         parts = name.split('+')
@@ -184,7 +211,8 @@ class PipelineManager:
         classes = descriptor.engine_classes()
         parameters = {role: self.engine_config(cls, descriptor.parameters.get(role)) for role, cls in classes.items()}
         return build_pipeline(descriptor.detector, descriptor.recognizer, descriptor.unified,
-                              region_detector_name=descriptor.region_detector,
+                              region_detector_name=descriptor.region_detector, aligner_name=descriptor.aligner,
+                              masker_name=descriptor.masker,
                               language=language,
                               log_loading=log_loading, pipeline_settings={**descriptor.settings, **self.config.processing_overrides()},
                               pipeline_name=descriptor.name, model_parameters=parameters)
@@ -199,6 +227,12 @@ class PipelineManager:
             if key in self._loaded:
                 self._lru[key] = time.monotonic()
                 return self._loaded[key]
+            building = self._building.setdefault(key, threading.Lock())
+        with building:
+            with self._lock:
+                if key in self._loaded:  # Another thread loaded it in the meantime.
+                    self._lru[key] = time.monotonic()
+                    return self._loaded[key]
             try:
                 descriptor = self.resolve(name)
                 if descriptor is None:
@@ -207,13 +241,15 @@ class PipelineManager:
                 if not pipeline.available:
                     raise RuntimeError('One or more engines could not initialize; check their dependency and model-asset messages')
             except Exception as error:
-                self.errors[key] = str(error)
+                with self._lock:
+                    self.errors[key] = str(error)
                 logger.warning(f'Cannot load pipeline {key}: {error}')
                 return None
-            self.errors.pop(key, None)
-            self._loaded[key] = pipeline
-            self._lru[key] = time.monotonic()
-            self._evict_locked(exclude=key)
+            with self._lock:
+                self.errors.pop(key, None)
+                self._loaded[key] = pipeline
+                self._lru[key] = time.monotonic()
+                self._evict_locked(exclude=key)
             return pipeline
 
     def _evict_locked(self, exclude=None):

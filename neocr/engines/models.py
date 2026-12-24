@@ -3,7 +3,7 @@ Model weight management for engines.
 
 Handles fetching model files from the HuggingFace Hub (honoring the shared
 HF cache) or from direct URLs, with support for multiple variants
-(safetensors, onnx, tflite, pt, ...) and sizes. Engines describe their
+(safetensors, onnx, pt, ...) and sizes. Engines describe their
 models declaratively with `ModelSpec`s and resolve them to local paths at
 init time; downloads require explicit permission.
 """
@@ -19,27 +19,31 @@ from loguru import logger
 DEFAULT_MODEL_CACHE = Path.home() / '.cache' / 'neocr' / 'models'
 
 # Default backend preference (docs/specs/model-backends.md §3)
-DEFAULT_BACKEND_PREFERENCE = ['onnx', 'torch', 'transformers', 'tflite']
+DEFAULT_BACKEND_PREFERENCE = ['onnx', 'torch', 'transformers']
 
 
 @dataclass
 class ModelSpec:
     """A single downloadable model file."""
     filename: str
-    # HuggingFace repository, e.g. "kha-white/manga-ocr-base"
+    # HuggingFace repository, e.g. "Kellenok/PP-OCRv6_manga"
     repo_id: Optional[str] = None
     # Direct URL alternative (e.g. GitHub release asset)
     url: Optional[str] = None
-    # Human readable variant label (e.g. "onnx", "tflite-int8", "yolo12s")
+    # Human readable variant label (e.g. "onnx", "yolo12s")
     variant: str = ''
     # Size label for models shipped in multiple sizes
     size: str = ''
-    # Runtime backend: 'torch' | 'transformers' | 'onnx' | 'tflite'
+    # Release label for models published in several versions (e.g. "v0.2")
+    version: str = ''
+    # Runtime backend: 'torch' | 'transformers' | 'onnx'
     backend: str = ''
     # Precision label: 'fp32' | 'fp16' | 'int8' ('' when not applicable)
     precision: str = ''
     # Optional revision/commit for HF repos
     revision: Optional[str] = None
+    # Expected SHA-256 of a direct-URL download, verified before the file is kept
+    sha256: Optional[str] = None
 
     @property
     def label(self) -> str:
@@ -63,7 +67,7 @@ class ModelSpec:
 class ModelFamily:
     """
     A named family of model files (one engine can own several), e.g. all
-    size variants of AnimeText_yolo or all onnx/tflite exports of a
+    size variants of AnimeText_yolo or all onnx exports of a
     detector.
     """
     name: str
@@ -110,12 +114,20 @@ class ModelFamily:
         return [s.size for s in self.specs if s.size]
 
 
-def _download_direct(url: str, destination: Path):
+def _download_direct(url: str, destination: Path, sha256: Optional[str] = None):
+    import hashlib
     destination.parent.mkdir(parents=True, exist_ok=True)
     logger.info(f'Downloading model from {url} to {destination}')
     tmp = destination.with_suffix(destination.suffix + '.part')
     try:
         urllib.request.urlretrieve(url, str(tmp))
+        if sha256:
+            digest = hashlib.sha256()
+            with open(tmp, 'rb') as f:
+                for block in iter(lambda: f.read(1 << 20), b''):
+                    digest.update(block)
+            if digest.hexdigest() != sha256:
+                raise ValueError(f'Checksum mismatch for {url}: expected {sha256}, got {digest.hexdigest()}')
         tmp.rename(destination)
     except Exception as e:
         if tmp.exists():
@@ -192,7 +204,7 @@ def resolve_model(spec: ModelSpec, engine_name: str = '', cache_dir: Optional[Pa
         if not destination.exists():
             if offline or downloads_disabled():
                 raise FileNotFoundError(f'Model asset is not cached: {destination}')
-            _download_direct(spec.url, destination)
+            _download_direct(spec.url, destination, spec.sha256)
         return destination
 
     raise ValueError(f'ModelSpec needs a repo_id or url: {spec}')
@@ -211,7 +223,7 @@ def select_spec(family: ModelFamily, engine_name: str, config: Optional[Dict] = 
     """
     config = config or {}
 
-    selection = {key: config[key] for key in ('variant', 'size', 'backend', 'precision') if config.get(key)}
+    selection = {key: config[key] for key in ('variant', 'size', 'version', 'backend', 'precision') if config.get(key)}
     candidates = [spec for spec in family.specs if all(getattr(spec, key) == value for key, value in selection.items())]
     if not candidates:
         raise ValueError(f'No model matches {selection} for {engine_name}')
@@ -231,7 +243,7 @@ def resolve_family(family: ModelFamily, engine_name: str, config: Optional[Dict]
     """
     Resolve a ModelFamily using per-engine config overrides.
 
-    Supported config keys: `variant`, `size`, `backend`, `precision`,
+    Supported config keys: `variant`, `size`, `version`, `backend`, `precision`,
     `model_path` (explicit local path override, skipping downloads
     entirely). Spec selection follows docs/specs/model-backends.md §3.
     """
@@ -258,25 +270,6 @@ def selected_spec(family: ModelFamily, engine_name: str, config: Optional[Dict] 
     """Resolve which ModelSpec a config selects, without downloading."""
     config = config or {}
     return select_spec(family, engine_name, config, preference=preference)
-
-
-def resolve_with_legacy_dir(family: ModelFamily, engine_name: str, config: Optional[Dict] = None, legacy_dir: Optional[Path] = None, cache_dir: Optional[Path] = None) -> Path:
-    """
-    Like resolve_family, but first checks a legacy directory for the model
-    file (e.g. ~/.config/ndlocr_lite for models downloaded by a previous
-    neocr version) to avoid re-downloading.
-    """
-    config = config or {}
-    if any(config.get(key) for key in ('model_path', 'repo_id', 'url', 'revision', 'filename')):
-        return resolve_family(family, engine_name, config, cache_dir)
-    spec = select_spec(family, engine_name, config)
-
-    if legacy_dir and spec.filename:
-        legacy_candidate = Path(legacy_dir) / spec.filename
-        if legacy_candidate.exists():
-            return legacy_candidate
-
-    return resolve_family(family, engine_name=engine_name, config=config, cache_dir=cache_dir)
 
 
 def log_model_resolved(engine_name: str, label: str, path: Path):

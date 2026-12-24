@@ -9,24 +9,17 @@ No model weights are included in the package.
 
 | Engine | Native output / language | Reference and recommendations |
 |---|---|---|
-| `animetext` | Region boxes and confidence; one `text_block` class. No native line boxes, masks, or orientation. Manga/anime detection domain, not a recognition-language limit. | [AnimeText card](https://huggingface.co/deepghs/AnimeText_yolo). Reported F1 thresholds n=.251, s=.272, m=.299, l=.426, x=.425. Keep per-size recommendations distinct from experimental low thresholds. |
-| `ctd` | Blocks, line quadrilaterals and a page-level semantic text mask. Direction and reading order are geometry-derived. | [Vendored CTD inference](https://github.com/kha-white/comic-text-detector). Prepared/rectified crops are not padded or rectified twice. Long-line chunks carry explicit transforms. |
-| `hayai` | Crop text in Japanese, Chinese, Korean and English. No glyph/word/line localization. | [Torch card](https://huggingface.co/JustANormalTinkerer/hayai-ocr-v2), [ONNX card](https://huggingface.co/JustANormalTinkerer/hayai-ocr-v2-onnx). Current cached card recommends greedy Japanese decoding, repetition penalty 1.0, and NFKC/control-whitespace/CJK-space cleanup. Normalization preserves raw text. |
-| `manga_ocr` | Japanese crop text; no native boxes or recognition confidence. | [Repository](https://huggingface.co/kha-white/manga-ocr-base), cached configuration and adapter. Cached README unavailable. Uses explicit BertJapaneseTokenizer loading, including Transformers 5 compatibility. |
+| `animetext` | Region boxes and confidence; one `text_block` class. No native line boxes, masks, or orientation. Manga/anime detection domain, not a recognition-language limit. | [AnimeText card](https://huggingface.co/deepghs/AnimeText_yolo). Reported F1 thresholds n=.251, s=.272, m=.299, l=.426, x=.425. Keep per-size recommendations distinct from experimental low thresholds. The `pt` variant runs through Ultralytics (internal NMS); the `onnx` variant runs on onnxruntime and returns raw candidates (centred 114-grey letterbox, sigmoid scores), deduplicated by nested-region merging. |
+| `hayai` | Crop text in Japanese, Chinese, Korean and English. No glyph/word/line localization. | [Card](https://huggingface.co/JustANormalTinkerer/hayai-ocr-v2.7-supernova), v2.7, pinned revision. Plain PyTorch, greedy; 128 to 512 patches chosen from the crop. Same text as the release code on 110/110 local blocks. No ONNX export exists. |
 | `meiki` detector | Text-line boxes and scores. | [Upstream implementation](https://github.com/rtr46/meikiocr). Cached model README unavailable. Letterboxing and target-size scaling are matched to the ONNX contract. |
 | `meiki` recognizer | Character detections, boxes, text and scores; Japanese/English focus. Not native word segmentation. | Same upstream implementation. Horizontal and vertical models; punctuation-weighted scores are identified as adjusted confidence. |
-| `ndl_deim` | 17 document-layout classes, boxes, confidence and predicted character-count buckets. | [NDLOCR-Lite README/source](https://github.com/ndl-lab/ndlocr-lite). Text blocks, figures, ruby and tables remain in layout data; recognition selects line classes. |
-| `ndl_parseq` | Japanese line text; 30/50/100-character cascade. No native text geometry or output confidence. | Same NDL source. Required vertical rotation is model preprocessing. |
-| `ndlocrlite` | NDL layout and line text, with geometric XY-cut reading order. | Same NDL source. Reading order is not a native neural-model output. Non-text classes are exported independently of paragraphs. |
-| `yomitoku_dbnet` | Text quads and contour scores. | [Open-beta repository](https://huggingface.co/KotaroKinoshita/yomitoku-text-detector-dbnet-open-beta), installed upstream config and strict state dict. Family starting values include .2 map threshold, .5 contour threshold, unclip 2.0. |
-| `yomitoku_dbnet_v2_1` | ResNet50 DBNet text quads and scores. | [v2.1 card](https://huggingface.co/KotaroKinoshita/yomitoku-text-detector-dbnet-v2_1) is a placeholder. Cached weights load strictly against the architecture and produce detections. Preprocessing/thresholds are family starting values, not independently documented v2.1 recommendations. |
-| `yomitoku_parseq` | Line text and sequence confidence, no word or character boxes. Japanese/English charset. | [Repository](https://huggingface.co/KotaroKinoshita/yomitoku-text-recognizer-parseq-open-beta), vendored architecture/tokenizer. Base and small variants must use their actual dimensions and weights; not interchangeable labels. |
-| `koharu` | Boxes, masks, scores and four classes: text, onomatopoeia, bubble, panel. No reading order or text-to-bubble relation prediction. | [Card](https://huggingface.co/mayocream/koharu-layout-rfdetr-seg-2xl-1152). RF-DETR 1.7.0, resolution 1152, thresholds .25/.20/.50/.50, CUDA recommended. `xyxy`, `mask`, `class_id`, `confidence` are the documented output fields. |
-| `shadowb` | YOLO26s instance segmentation: frame=0, text=1, balloon=2, boxes/masks/scores. No OCR or ruby class. | [Card](https://huggingface.co/ShadowB/Manga109-panel-balloon-text-yolov26-segmentation). Input 1280, conf .25, IoU .7 where applicable, `retina_masks=True`. Keep nested panel/balloon/text detections; OCR only text. |
-| `ppocr_v6_det` | Manga-tuned DB line contours/quads and scores; optional page probability map. No panel/balloon classifier. | [Kellenok card](https://huggingface.co/Kellenok/PP-OCRv6_manga). ONNX FP32/FP16; longest side 960, DB threshold .15, contour score .25, constant-offset unclip 1.4. Semantic maps are not per-instance masks. |
-| `ppocr_v6_rec` | Japanese/Chinese line text and CTC token confidence; no native glyph boxes. | Same Kellenok card. Height 48, dynamic width, BGR input, vertical crops rotated counterclockwise, matching 18,708-symbol dictionary. |
-| `manga_ocr_mobile` | Japanese crop text, no geometry. | [Mobile preview card](https://huggingface.co/bluolightning/manga-ocr-mobile). Cached v1_fp16 encoder, four-layer decoder and tokenizer. Aspect-preserving square padding and decoder position handling were checked against cached signatures and sample inference. The card does not fully specify normalization; the exposed family baseline is explicitly identified as such. |
-| `paddleocr_vl_manga` | Japanese manga/SFX crop text, no full-page detection or localization. | [sorryhyun card](https://huggingface.co/sorryhyun/paddleocr-vl-1.6-manga-lora). Requires PaddleOCR-VL-1.6 base + PEFT LoRA + tuned vision tower/projector. `OCR:` prompt, greedy decode, 48-token evaluation cap, `use_cache=True`, approximately 12% tight-crop margin and orientation-preserving deskew. Long/multi-line SFX and runaways remain documented limitations. |
+| `hayai_seg` | Boxes, masks, scores and four classes: text, onomatopoeia, bubble, panel. No OCR or reading order. | [Card](https://huggingface.co/JustANormalTinkerer/hayai-yolo26m-segmentation-better). Raw ONNX export; confidence .25, IoU .7, input 1024. Boxes and scores match Ultralytics. |
+| `ppocr_v6_det` | Manga-tuned DB line contours/quads and scores; optional page probability map. No panel/balloon classifier. | [Card](https://huggingface.co/Kellenok/PP-OCRv6_manga). `version` v0.3 (default), v0.2 or v0.1. Defaults tuned on the local ground truth (docs/evaluation.md): longest side 1536, threshold .10, box score .55, unclip 2.5; the card demonstrates 960, .15, .25, 1.5. |
+| `ppocr_v6_rec` | Japanese/Chinese line text and CTC token confidence; no native glyph boxes. | Same card and versions, each with its own dictionary. Height 48, dynamic width, BGR input, vertical crops rotated counterclockwise. Recommends hiding reads under confidence 0.5. |
+| `paddleocr_vl_manga` | Manga/SFX crop text in Japanese, Korean and Chinese; no localization. Mean greedy token probability as confidence. | [Card](https://huggingface.co/sorryhyun/paddleocr-vl-1.8-manga-ft), folder v1.2, pinned revision, merged weights. Printed ruby comes as `<rt>` markup and is removed unless `keep_ruby` is set. Runaway decodes are rejected. |
+| `manga_ocr_charspot` | Japanese text-box text with per-character boxes and heatmap scores in learned reading order; ruby removed by the model. | [Card](https://huggingface.co/muscgab/manga-ocr-charspot), pinned revision. ONNX, `variant` base (default), small or nano. |
+| `manga_ocr_ar` | Japanese text-box text with token probabilities. | [Card](https://huggingface.co/muscgab/manga-ocr-ar-experimental), branch `ns3-98k`, pinned revision; experimental. Same text as the release code on 110/110 local blocks. |
+| `manga_text_mask` | Text pixels of a crop; no boxes or text. | [Card](https://huggingface.co/muscgab/manga-text-mask-birefnet). `variant` coverage (default) or glyph; masks identical to the release code on 16/16 crops each. |
 
 ## Service And OS Adapters
 
@@ -43,29 +36,29 @@ evidence rather than asserting independent author verification.
 | `bing` | Regions, lines and words from service responses. |
 | `azure` | Document paragraphs, lines, words and geometry; features/languages depend on service model. |
 | `ocrspace` | Words and overlay lines; line boxes synthesized. |
-| `screenai` | Symbol, word and line geometry; paragraph grouping synthesized. Local binary is platform-specific and is not downloaded without permission. |
+| `screenai` | Symbol, word and line geometry; paragraphs from its block numbers, adjacent ones merged. Ruby is filtered by neocr. Packages exist for Windows, macOS and Linux x86-64; not downloaded without permission. Run on Linux, December 2026. |
 | `avision` | macOS text observations/line boxes; no native word segmentation in this adapter. |
 | `alivetext` | macOS VisionKit line/word boxes; run-loop restrictions. |
 | `winrtocr` | Windows native words; merged line boxes. Language packs are OS-dependent. |
 | `oneocr` | Native Windows or explicitly configured remote line/word boxes. No verified fixed ja/en-only restriction. |
-| `easyocr` | Recognized text quads and confidence. No symbol localization. |
-| `rapidocr` | Library text boxes/transcriptions; recognition languages depend on selected models. Cache-only loading preflights detector/classifier/recognizer files and requires an embedded ONNX character dictionary, avoiding library fallback downloads. |
 
 ## Runtime Verification
 
 Offline smoke tests use the actual cached files, not mock models. The tested
 environment is Linux, Python 3.14, torch 2.14 / torchvision 0.29, Transformers
-5.16.1, PEFT 0.20, ONNX Runtime 1.27, LiteRT 2.2 and Ultralytics 8.4.141.
+5.16.1, PEFT 0.20, ONNX Runtime 1.27 and Ultralytics 8.4.141.
 
-The new PP-OCRv6 detector/recognizer, YomiToku v2.1, ShadowB segmentation,
-Mobile reader and PaddleOCR-VL manga reader execute with cached assets. A
-known Japanese crop was read correctly by PP-OCRv6, Mobile, Hayai ONNX and the
-manga LoRA. A smoke test is not a claim about accuracy on unlabelled pages.
+The PP-OCRv6 detector/recognizer and PaddleOCR-VL manga reader execute with cached assets. A
+known Japanese crop was read correctly by PP-OCRv6 and PaddleOCR-VL. A smoke test is not a claim about accuracy on unlabelled pages.
+
+ncnn 20261020 has two faults the adapters avoid. It uploads 3D fp32 arrays whose
+plane size is not a multiple of four incorrectly to Vulkan (seen on an RX 580,
+RADV), and its CPU RMSNorm segfaults, so `backend = ncnn` requires Vulkan.
 
 Model masks are serialized losslessly with shape, dtype and origin. All
 classes are returned even when not recognized. Filtering of confirmed ruby or
 duplicates leaves the source region and diagnostic reason available.
 
 Removed models' cached files are left untouched. The removed region detector
-and old Manga OCR TFLite conversion do not appear as selectable engines; an
+and the Manga OCR TFLite and Mobile readers do not appear as selectable engines; an
 affected named pipeline reports the missing model and suggested alternatives.

@@ -1,7 +1,7 @@
 """Image and geometry helpers shared by engines and pipelines."""
 
 import io
-from math import atan2, cos, radians, sin, sqrt
+from math import atan2, cos, inf, radians, sin, sqrt
 from pathlib import Path
 from typing import List, Optional, Tuple, Union
 
@@ -15,6 +15,12 @@ try:
     optimized_png_encode = True
 except ImportError:
     optimized_png_encode = False
+
+
+try:
+    import pillow_jxl  # noqa: F401  Registers JPEG XL with Pillow
+except ImportError:
+    pass
 
 
 def input_to_pil_image(img) -> Tuple[Optional[Image.Image], bool]:
@@ -355,19 +361,21 @@ def crop_bounding_box(img: Image.Image, box: BoundingBox, padding: float = 0.0) 
     return img.crop((x1, y1, x2, y2))
 
 
-def contact_pad_boxes(boxes: List[List[float]], img_width: int, img_height: int, ratio: float = 0.3) -> List[List[float]]:
+def contact_pad_boxes(boxes: List[List[float]], img_width: int, img_height: int, ratio: float = 0.3,
+                      limit: float = 0) -> List[List[float]]:
     """
     Dilate axis-aligned pixel boxes with 'contact' padding: each side grows
-    by up to `ratio` * (short side of the box), but stops halfway to the
-    nearest predicted neighbour (and at the image border). Isolated boxes
-    get the full dilation; packed boxes share the gap.
+    by up to `ratio` * (short side of the box), at most `limit` pixels (0 = no
+    limit), but stops halfway to the nearest predicted neighbour (and at the
+    image border). Isolated boxes get the full dilation; packed boxes share
+    the gap.
 
     `boxes` is a list of [x1, y1, x2, y2]; the padded list is returned.
     """
     padded = []
     for i, (x1, y1, x2, y2) in enumerate(boxes):
         short_side = min(x2 - x1, y2 - y1)
-        cap = short_side * ratio
+        cap = min(short_side * ratio, limit or inf)
 
         left = right = top = bottom = cap
         for j, b in enumerate(boxes):

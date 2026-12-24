@@ -3,10 +3,12 @@
 import tkinter as tk
 from tkinter import messagebox, ttk
 
-from .engines.registry import AVAILABLE_DETECTORS, AVAILABLE_RECOGNIZERS, AVAILABLE_UNIFIED
+from .engines.registry import AVAILABLE_DETECTORS, AVAILABLE_MASKERS, AVAILABLE_RECOGNIZERS, AVAILABLE_UNIFIED
 from .pipeline.base import Param, params_schema, parameter_defaults
-from .pipeline.settings import PROCESSING_OPTIONS, expand_preset, recommended_processing, validate_processing
-from .pipeline_manager import PipelineDescriptor
+from .pipeline.settings import (
+    PROCESSING_OPTIONS, canonical_setting, expand_preset, recommended_processing, validate_processing,
+)
+from .pipeline_manager import _ROLES, PipelineDescriptor
 from .ui_helpers import Tooltip, scrollable_page
 
 
@@ -16,11 +18,11 @@ class PipelineDialog:
         self.edit_name = name
         self.section = dict(editor.pipeline_sections_data.get(name, {}))
         if descriptor and not self.section:
-            self.section.update({role: getattr(descriptor, role) for role in
-                                 ('region_detector', 'detector', 'recognizer', 'unified') if getattr(descriptor, role)})
+            self.section.update({role: getattr(descriptor, role) for role in _ROLES if getattr(descriptor, role)})
         self.custom = expand_preset({key: value for key, value in self.section.items()
-                                     if key in PROCESSING_OPTIONS or key == 'normalization'})
-        self.parameters = {key: value for key, value in self.section.items() if '.' in key}
+                                     if canonical_setting(key) in PROCESSING_OPTIONS or key == 'normalization'})
+        self.parameters = {key: value for key, value in self.section.items()
+                           if '.' in key and canonical_setting(key) not in PROCESSING_OPTIONS}
         self.refreshing = False
         self.window = tk.Toplevel(editor.root)
         self.window.title('Edit Pipeline' if name else 'Add Pipeline')
@@ -43,13 +45,18 @@ class PipelineDialog:
                 ('unified', 'Single-pass engine', AVAILABLE_UNIFIED),
                 ('region_detector', 'Optional region/layout detector', AVAILABLE_DETECTORS),
                 ('detector', 'Text detector', AVAILABLE_DETECTORS),
-                ('recognizer', 'Text recognizer', AVAILABLE_RECOGNIZERS)), 1):
+                ('recognizer', 'Text recognizer', AVAILABLE_RECOGNIZERS),
+                ('aligner', 'Optional block aligner', {name: cls for name, cls in AVAILABLE_RECOGNIZERS.items()
+                                                      if cls.capabilities.symbol_bounding_boxes}),
+                ('masker', 'Optional text mask', AVAILABLE_MASKERS)), 1):
             ttk.Label(top, text=label).grid(row=row, column=0, sticky='w')
             var = tk.StringVar(value=self.section.get(role, ''))
             widget = ttk.Combobox(top, textvariable=var, values=['']+sorted(table), state='readonly')
             widget.grid(row=row, column=1, columnspan=2, sticky='ew', padx=8, pady=2)
             Tooltip(widget, 'Choose a model; recommendations and supported processing update below. A single-pass engine replaces all other stages.'
-                    if role == 'unified' else 'Choose a composable model. A region detector groups text; only text classes are recognized. Non-text layout is retained in JSON.')
+                    if role == 'unified' else 'With block recognition, a character-box reader places the recognizer\'s block text on the detected lines. Unused when the recognizer returns character boxes itself.'
+                    if role == 'aligner' else 'Adds a pixel mask of the lettering to the JSON layout, for cleaning or typesetting. With Mask surrounding artwork it also hides everything else from the recognizer.'
+                    if role == 'masker' else 'Choose a composable model. A region detector groups text; only text classes are recognized. Non-text layout is retained in JSON.')
             self.roles[role] = var
             self.role_widgets[role] = widget
             var.trace_add('write', lambda *_, selected=role: self.refresh(selected))
@@ -125,12 +132,17 @@ class PipelineDialog:
         if key in ('furigana_filter', 'reorder_text', 'merge_close_paragraphs', 'support_center_aligned_text'):
             provider = self.classes.get('unified') or detector
             return bool(provider and provider.capabilities.line_bounding_boxes)
-        if key in ('deskew', 'crop_padding_mode', 'crop_padding_ratio'):
+        if key in ('group_lines', 'recognition_unit', 'join_fragments', 'fragment_gap'):
+            return bool(detector and detector.capabilities.line_bounding_boxes)
+        if key in ('deskew', 'crop_padding_mode', 'crop_padding_ratio', 'crop_padding_limit'):
             return bool(detector)
+        if key in ('region_contain_action', 'region_contain_thresh', 'region_nms'):
+            return bool(self.classes.get('region_detector')
+                        or getattr(detector, 'detection_granularity', 'line') == 'region')
         if key.startswith('region_') or key == 'keep_unassigned_lines':
             return bool(self.classes.get('region_detector'))
         if key == 'mask_crops':
-            return bool(detector and detector.capabilities.masks)
+            return bool(self.classes.get('masker') or detector and detector.capabilities.masks)
         return True
 
     def record_custom(self, key):
@@ -157,9 +169,9 @@ class PipelineDialog:
         self.refreshing = True
         try:
             if changed == 'unified' and self.roles['unified'].get():
-                for role in ('detector', 'recognizer', 'region_detector'):
+                for role in _ROLES[:-1]:
                     self.roles[role].set('')
-            elif changed in ('detector', 'recognizer', 'region_detector') and self.roles[changed].get():
+            elif changed in _ROLES[:-1] and self.roles[changed].get():
                 self.roles['unified'].set('')
             try:
                 self.classes = self.descriptor().engine_classes()

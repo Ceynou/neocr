@@ -252,7 +252,10 @@ class OutputResult:
             with file_path.open('w' if settings.output_format == 'json' else 'a', encoding='utf-8') as f:
                 f.write(string)
 
-    def __call__(self, img_or_path, screen_capture_properties, filter_text, auto_pause, notify, request_config=None, request_settings=None):
+    def __call__(self, img_or_path, screen_capture_properties, filter_text, auto_pause, notify, request_config=None, request_settings=None,
+                 page=None, reply=None):
+        """`page`: the image after the first half of `request_config`'s run, if that is already done.
+        `reply`: the client to answer instead of every WebSocket listener."""
         engine_index_local = state.engine_index
         engine_instance = request_config if request_config is not None else state.engine_instances[engine_index_local]
         settings = request_settings or getattr(engine_instance, 'settings', None) or Settings()
@@ -318,9 +321,9 @@ class OutputResult:
                 processing_time = self.previous_processing_time
             else:
                 start_time = time.monotonic()
-                res, result_data = engine_instance(img_or_path, settings=settings)
+                res, result_data = engine_instance(img_or_path if page is None else page, settings=settings)
                 end_time = time.monotonic()
-                processing_time = end_time - start_time
+                processing_time = end_time - start_time + (page.seconds if page is not None else 0)
                 if filter_text and (not two_pass_processing_active) and res:
                     self.previous_image = img_or_path
                     self.previous_result_data = result_data
@@ -332,7 +335,9 @@ class OutputResult:
             if state.auto_pause_handler and auto_pause:
                 state.auto_pause_handler.stop_timer()
             logger.opt(colors=True).warning(f'<cyan>{engine_name}</> reported an error after {processing_time:0.03f}s: {{}}', result_data)
-            if self.write_to == 'websocket' and state.websocket_server_thread:
+            if reply is not None:
+                reply.send({'type': 'error', 'pipeline': engine_instance.name, 'message': str(result_data)})
+            elif self.write_to == 'websocket' and state.websocket_server_thread:
                 state.websocket_server_thread.send_text(json.dumps({'type': 'error', 'pipeline': engine_instance.name,
                                                                    'message': str(result_data)}))
             return False
@@ -375,7 +380,8 @@ class OutputResult:
             output_text = self._post_process(result_data_text, settings)
 
         if settings.output_format == 'json':
-            output_string = json.dumps(asdict(result_data), ensure_ascii=False, default=_json_default)
+            output_string = json.dumps({**({'id': reply.id} if reply is not None else {}), **asdict(result_data)},
+                                       ensure_ascii=False, default=_json_default)
         else:
             output_string = output_text
 
@@ -392,7 +398,13 @@ class OutputResult:
         if notify and self.notifications and state.notifier:
             state.notifier.send(title='neocr', message='Text recognized: ' + output_text, urgency=get_notification_urgency())
 
-        self._send_output(img_or_path, output_string, settings)
+        if reply is not None:
+            if settings.output_format == 'json':
+                reply.send_raw(output_string)
+            else:
+                reply.send({'type': 'text', 'text': output_string})
+        if reply is None or self.write_to != 'websocket':
+            self._send_output(img_or_path, output_string, settings)
 
         if state.auto_pause_handler and auto_pause:
             if not state.paused.is_set():

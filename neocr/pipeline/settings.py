@@ -34,14 +34,16 @@ PROCESSING_OPTIONS = dict([
     _option('trim_threshold', 'Image Preparation', 'Margin color tolerance', 12,
             'Maximum channel difference from the border color considered a margin (0-255). Higher values may remove faint content.', low=0, high=255),
     _option('deskew', 'Image Preparation', 'Deskew quadrilateral crops', True,
-            'Rectify genuine four-corner detections, preserving vertical text. Does not undo prepared CTD crops. Region boxes are not treated as detected individual text lines.'),
+            'Rectify genuine four-corner detections, preserving vertical text. Does not undo crops the detector prepared. Region boxes are not treated as detected individual text lines.'),
     _option('mask_crops', 'Image Preparation', 'Mask surrounding artwork', False,
-            'Use an instance or page text mask to hide surrounding pixels in recognition crops. Probability masks use a 0.5 cutoff; integer masks use nonzero pixels. Off by default: imperfect masks may erase characters.'),
+            'Hide the pixels around the text in recognition crops, using the text mask stage if there is one, else the masks of the detector. The surroundings become white, or black around light text. Probability masks use a 0.5 cutoff; integer masks use nonzero pixels. Off by default: imperfect masks may erase characters.'),
     _option('crop_padding_mode', 'Image Preparation', 'Crop margin policy', 'none',
-            'None uses the detected extent. Contact adds a margin limited by nearby text; uniform adds it on every side. Prepared CTD crops are never padded again.',
+            'None uses the detected extent. Contact adds a margin limited by nearby text; uniform adds it on every side. Crops the detector prepared are never padded again.',
             choices=['none', 'contact', 'uniform']),
     _option('crop_padding_ratio', 'Image Preparation', 'Extra crop margin', 0.0,
             'Margin as a fraction of the short side, only when a margin policy is enabled. Padding does not enlarge reported detection boxes.', low=0.0, high=1.0),
+    _option('crop_padding_limit', 'Image Preparation', 'Largest extra margin', 0,
+            'Upper limit of the extra margin in pixels, whatever the ratio gives; 0 sets no limit. Some readers were trained on boxes grown by a few pixels.', low=0, high=256),
     _option('text_orientation', 'Detection & Layout', 'Text direction', 'auto',
             'Auto preserves model direction evidence. A region containing several columns is not classified solely from its outer aspect ratio. Override only for uniformly oriented pages.',
             choices=['auto', 'vertical', 'horizontal']),
@@ -57,6 +59,22 @@ PROCESSING_OPTIONS = dict([
             'Do not recover a region if the union of all detected text lines covers this fraction of its area. Coverage includes lines assigned to neighboring regions.', low=0.0, high=1.0),
     _option('region_fallback_overlap', 'Detection & Layout', 'Duplicate recovery overlap', 0.9,
             'Suppress recovery crops that cover essentially the same area. This is intersection over the smaller area, not IoU.', low=0.0, high=1.0),
+    _option('region_contain_action', 'Detection & Layout', 'Nested text regions', 'merge',
+            'Merge unions a text region lying mostly inside another into its container, whatever their scores (detectors often score the inner fragment higher). Drop removes fragments inside a higher-scored region. Keep returns the detector output unchanged. Panels, balloons and text never affect one another.',
+            choices=['merge', 'drop', 'keep']),
+    _option('region_contain_thresh', 'Detection & Layout', 'Nested region coverage', 0.8,
+            'Fraction of a region that must lie inside another region of the same class to be merged or dropped. 0 disables nested-region handling.', low=0.0, high=1.0),
+    _option('region_nms', 'Detection & Layout', 'IoU-suppress raw regions', False,
+            'Run IoU non-maximum suppression on raw region candidates before nested-region handling. Only detectors returning raw candidates (the AnimeText ONNX backend) are affected; others always suppress internally. On the local ground truth it added nothing once nested regions are merged.'),
+    _option('join_fragments', 'Detection & Layout', 'Join split line pieces', False,
+            'Merge pieces of one detected line that the line detector split at a long dash, a wide space or a panel border: same direction, on one centre line, similar thickness. Neighbouring columns, ruby and separate balloons stacked in a column are offset sideways and stay separate.'),
+    _option('fragment_gap', 'Detection & Layout', 'Largest joined gap', 2.0,
+            'Largest gap between joined pieces, in line thicknesses. A date such as 1月22日 (金) needs about 2.', low=0.0, high=4.0),
+    _option('group_lines', 'Detection & Layout', 'Group lines into blocks', False,
+            'Cluster line-detector output into blocks by geometry (orientation, thickness, gaps, alignment), following the Chimahon line merger. Lines already grouped by the detector or a region stage keep their grouping.'),
+    _option('recognition_unit', 'Detection & Layout', 'Recognition unit', 'line',
+            'Line reads every detected line. Block reads each block of grouped lines as one crop, masked to the union of its lines, which suits text-box readers; the text is then aligned back onto the lines by character boxes (the recognizer\'s or an aligner\'s) or, failing that, by line length.',
+            choices=['line', 'block']),
     _option('reorder_text', 'Detection & Layout', 'Order detected lines', False,
             'Order genuine text lines within their existing block. Region-only reads keep their grouping; this does not invent line boxes or cross panel boundaries.'),
     _option('merge_close_paragraphs', 'Detection & Layout', 'Merge neighboring blocks', False,
@@ -65,6 +83,8 @@ PROCESSING_OPTIONS = dict([
             'With Merge neighboring blocks enabled, also accept centered alignment. Never merge different known region containers or region-only reads.'),
     _option('deduplicate', 'Text Cleanup', 'Remove confirmed duplicates', True,
             'Remove only near-identical ordered text with near-identical geometry. Shared characters, repeated dialogue in other places, or longer text alone are not sufficient.'),
+    _option('min_line_confidence', 'Text Cleanup', 'Minimum recognition confidence', 0.0,
+            'Hide lines read with a lower recognizer confidence; lines without a confidence are kept. Recognizer scales differ, so 0 (off) unless the recognizer recommends a value. PaddleOCR drops reads under 0.5 by default: most are artwork read as text.', low=0.0, high=1.0),
     _option('furigana_filter', 'Text Cleanup', 'Hide confirmed ruby text', False,
             'Use kana content, relative glyph thickness, direction, and a nearby larger parent line. Short dialogue is not ruby by length alone. Unavailable for block-only recognition.'),
     _option('normalization_nfkc', 'Text Cleanup', 'Unicode compatibility normalization', False,
@@ -79,6 +99,8 @@ PROCESSING_OPTIONS = dict([
             'Optional regular expression removed from recognized text. Destructive: leave empty unless you know which text to exclude.'),
     _option('output_format', 'Output', 'Output format', 'json',
             'JSON includes text, original-image geometry, all layout classes and compact masks. Text exports only the formatted transcription.', choices=['json', 'text']),
+    _option('layout_masks', 'Output', 'Include masks in JSON', True,
+            'Pixel masks of the detected regions and of the page text. They are most of the size of a result (several MB per page); turn them off when only text and boxes are needed.'),
     _option('join_lines', 'Output', 'Join lines without separators', False,
             'Affects plain-text formatting, not the line geometry in JSON.'),
     _option('join_paragraphs', 'Output', 'Join blocks without separators', False,
@@ -100,6 +122,14 @@ NORMALIZATION_PRESETS = {
     'none': [],
     'hayai_official': ['normalization_nfkc', 'normalization_strip_control', 'normalization_cjk_spaces'],
 }
+# comictxt spellings, accepted wherever a processing key is (`--set region.nms=true`).
+SETTING_ALIASES = {'region.contain_thresh': 'region_contain_thresh',
+                   'region.contain_action': 'region_contain_action',
+                   'region.nms': 'region_nms'}
+
+
+def canonical_setting(key):
+    return SETTING_ALIASES.get(key, key)
 
 
 @dataclass
@@ -117,7 +147,7 @@ class Settings:
 
 
 def expand_preset(layer):
-    result = dict(layer or {})
+    result = {canonical_setting(key): value for key, value in (layer or {}).items()}
     if 'normalization' in result:
         preset = result.pop('normalization')
         if preset not in NORMALIZATION_PRESETS:
@@ -145,7 +175,8 @@ def validate_processing(layer):
     return clean
 
 
-def recommended_processing(detector=None, recognizer=None, unified=None, region_detector=None, language=None):
+def recommended_processing(detector=None, recognizer=None, unified=None, region_detector=None, language=None,
+                           aligner=None, masker=None):
     values = dict(LAYERABLE_DEFAULTS)
     for engine in (region_detector, detector, recognizer, unified):
         values.update(getattr(engine, 'RECOMMENDED_PROCESSING', {}) or {})
@@ -154,6 +185,9 @@ def recommended_processing(detector=None, recognizer=None, unified=None, region_
     if detector is not None and getattr(detector, 'detection_granularity', 'line') == 'line':
         values['reorder_text'] = True
         values['furigana_filter'] = values['language'] == 'ja'
+        # Detectors without their own blocks: one paragraph per balloon instead of per line.
+        capabilities = getattr(detector, 'capabilities', None)
+        values['group_lines'] = not (capabilities and capabilities.paragraphs)
     return values
 
 

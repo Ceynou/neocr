@@ -129,13 +129,14 @@ class PipelineTests(unittest.TestCase):
         region = Detector([detection((10, 10, 90, 90), confidence=.9),
                            detection((15, 15, 85, 85), confidence=.8)])
         region.detection_granularity = 'region'
-        p = self.pipeline([detection((20, 20, 80, 80))], ['hello'], region=region)
+        # Keep both nested regions: the recovery coverage check is under test, not merging.
+        p = self.pipeline([detection((20, 20, 80, 80))], ['hello'], region=region, region_contain_action='keep')
         result = p.run(Image.new('RGB', (100, 100)))
         self.assertEqual(len(p.recognizer.crops), 1)
         self.assertEqual(len(result.layout_regions), 3)
 
     def test_ruby_needs_parent_and_remains_in_layout(self):
-        ruby = detection((43, 20, 47, 48), is_vertical=True)
+        ruby = detection((42, 20, 46, 48), is_vertical=True)
         body = detection((30, 20, 40, 80), is_vertical=True)
         p = self.pipeline([body, ruby], ['\u304b\u3093\u3058', '\u6f22\u5b57'], furigana_filter=True)
         # Sorted by x descending at the same top: ruby then body.
@@ -143,6 +144,30 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual([l.text for para in result.paragraphs for l in para.lines], ['\u6f22\u5b57'])
         self.assertEqual(len(result.layout_regions), 2)
         self.assertEqual(result.diagnostics[0]['reason'], 'ruby')
+
+    def test_ruby_position_follows_body_orientation(self):
+        kana, kanji = '\u304b\u3093\u3058', '\u6f22\u5b57'
+        cases = (
+            ('right of vertical body', (42, 20, 46, 48), (30, 20, 40, 80), 1),
+            ('too far from the body', (45, 20, 49, 48), (30, 20, 40, 80), 2),
+            ('left of vertical body', (24, 20, 28, 48), (30, 20, 40, 80), 2),
+            ('above horizontal body', (20, 25, 50, 29), (10, 30, 80, 40), 1),
+            ('below horizontal body', (20, 41, 50, 45), (10, 30, 80, 40), 2),
+        )
+        for name, ruby, body, kept in cases:
+            with self.subTest(name):
+                p = self.pipeline([detection(body), detection(ruby)], [kanji, kana], furigana_filter=True)
+                p.recognizer.recognize_texts = lambda image, crops, detections=None: OcrTextResult(
+                    [RecognitionData(kanji if d.bounding_box.width * 100 > 9.5 and d.bounding_box.height * 100 > 9.5
+                                     else kana) for d in detections])
+                result = p.run(Image.new('RGB', (100, 100)))
+                self.assertEqual(sum(len(para.lines) for para in result.paragraphs), kept)
+
+    def test_punctuation_is_never_ruby(self):
+        p = self.pipeline([detection((30, 20, 40, 80)), detection((42, 20, 46, 30))],
+                          ['\u6f22\u5b57', '\uff01\uff1f'], furigana_filter=True)
+        result = p.run(Image.new('RGB', (100, 100)))
+        self.assertEqual(sum(len(para.lines) for para in result.paragraphs), 2)
 
     def test_repeated_dialogue_elsewhere_is_not_a_duplicate(self):
         p = self.pipeline([detection((5, 5, 30, 25)), detection((55, 55, 80, 75))], ['hello', 'hello'])
@@ -196,6 +221,80 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(crop.getpixel((40, 40)), (0, 0, 0))
         self.assertTrue(any(region.kind == 'text_mask' for region in result.layout_regions))
         self.assertAlmostEqual(float(mask[0, 0]), .1)
+
+    def nested_detector(self):
+        detector = Detector([
+            detection((10, 10, 60, 90), label='text_block', confidence=.5),   # block
+            detection((40, 12, 58, 88), label='text_block', confidence=.9),   # its right column, scored higher
+            detection((12, 12, 30, 70), label='text_block', confidence=.8),   # its left column
+            detection((0, 0, 100, 100), label='frame', confidence=.95),       # panel holding everything
+        ])
+        detector.detection_granularity = 'region'
+        detector.text_classes = {'text_block'}
+        return detector
+
+    def test_nested_regions_merge_into_their_container_regardless_of_score(self):
+        recognizer = Recognizer(['block'])
+        p = OcrPipeline(self.nested_detector(), recognizer, settings=merge_settings({}, pipeline_layer={}))
+        result = p.run(Image.new('RGB', (100, 100)))
+        self.assertEqual(len(recognizer.crops), 1)
+        self.assertEqual(recognizer.crops[0].size, (50, 80))
+        text = [r for r in result.layout_regions if r.class_label == 'text_block']
+        self.assertEqual(len(text), 1)
+        self.assertEqual(text[0].metadata['nested_regions'], 2)
+        self.assertAlmostEqual(text[0].confidence, .9)
+        self.assertIn('frame', {r.class_label for r in result.layout_regions})
+
+    def test_nested_region_drop_depends_on_score_order_and_keep_is_raw(self):
+        # Drop keeps the higher-scored fragments first, so the block survives beside them;
+        # only a container scored above its fragments absorbs them.
+        for action, block_score, crops in (('drop', .5, 3), ('drop', .95, 1), ('keep', .95, 3)):
+            with self.subTest(action=action, block_score=block_score):
+                detector = self.nested_detector()
+                detector.detections[0].confidence = block_score
+                recognizer = Recognizer(['x'] * crops)
+                p = OcrPipeline(detector, recognizer,
+                                settings=merge_settings({}, pipeline_layer={'region.contain_action': action}))
+                p.run(Image.new('RGB', (100, 100)))
+                self.assertEqual(len(recognizer.crops), crops)
+
+    def test_region_nms_reaches_detectors_returning_raw_candidates(self):
+        seen = []
+        detector = self.nested_detector()
+        original = detector.detect_bboxes
+        detector.detect_bboxes = lambda image, nms=False: seen.append(nms) or original(image)
+        for value in (False, True):
+            p = OcrPipeline(detector, Recognizer(['x']), settings=merge_settings({}, pipeline_layer={'region.nms': value}))
+            p.run(Image.new('RGB', (100, 100)))
+        self.assertEqual(seen, [False, True])
+
+    def test_slanted_vertical_line_is_rectified_upright(self):
+        # A column leaning ~31 degrees (page 032). Ordering corners by x then y made a wide crop
+        # rotated clockwise, which the recognizer read backwards.
+        d = detection((20, 10, 70, 90))
+        d.polygon = [[20, 80], [56, 10], [70, 19], [34, 90]]
+        p = self.pipeline([d], ['x'])
+        p.run(Image.new('RGB', (100, 100)))
+        crop = p.recognizer.crops[0]
+        self.assertGreater(crop.height, 3 * crop.width)
+
+    def test_low_confidence_reads_are_hidden_but_unscored_ones_kept(self):
+        p = self.pipeline([detection((70, 10, 80, 50)), detection((40, 10, 50, 50)), detection((10, 10, 20, 50))],
+                          [], min_line_confidence=.5, furigana_filter=False)
+        p.recognizer.recognize_texts = lambda *a, **kw: OcrTextResult([
+            RecognitionData('本文', confidence=.9), RecognitionData('@', confidence=.2), RecognitionData('無印')])
+        result = p.run(Image.new('RGB', (100, 100)))
+        self.assertEqual(sorted(line.text for para in result.paragraphs for line in para.lines), ['本文', '無印'])
+        self.assertEqual([d['reason'] for d in result.diagnostics], ['low confidence'])
+
+    def test_hidden_low_confidence_read_does_not_remove_its_duplicate(self):
+        p = self.pipeline([detection((10, 10, 20, 50)), detection((10, 10, 20, 51))], [],
+                          min_line_confidence=.5, furigana_filter=False)
+        p.recognizer.recognize_texts = lambda *a, **kw: OcrTextResult([
+            RecognitionData('同じ', confidence=.2), RecognitionData('同じ')])
+        result = p.run(Image.new('RGB', (100, 100)))
+        self.assertEqual([line.text for para in result.paragraphs for line in para.lines], ['同じ'])
+        self.assertEqual([d['reason'] for d in result.diagnostics], ['low confidence'])
 
     def test_padding_does_not_disable_quadrilateral_rectification(self):
         d = detection((20, 20, 80, 80))

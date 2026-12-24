@@ -6,7 +6,7 @@ import sys
 import time
 import importlib.resources
 
-from .engines.registry import AVAILABLE_DETECTORS, AVAILABLE_RECOGNIZERS, AVAILABLE_UNIFIED, get_engine_class
+from .engines.registry import AVAILABLE_DETECTORS, AVAILABLE_MASKERS, AVAILABLE_RECOGNIZERS, AVAILABLE_UNIFIED, get_engine_class
 from .pipeline.base import params_schema, parameter_defaults
 from .pipeline.pipeline import OcrPipeline
 from .pipeline.settings import LAYERABLE_DEFAULTS
@@ -626,7 +626,7 @@ class ConfigGUI:
             'type': 'str',
             'frame': engines_frame
         }
-        ttk.Label(engines_frame, text='Preload list (order = preload order): named pipelines, bare unified engine names or\nbare detector+recognizer pairs like "ctd+manga_ocr", comma-separated. When empty,\nsections with preload = true or the default set are loaded at launch.',
+        ttk.Label(engines_frame, text='Preload list (order = preload order): named pipelines, bare unified engine names or\nbare detector+recognizer pairs like "ppocr_v6_det+ppocr_v6_rec", comma-separated. When empty,\nsections with preload = true or the default set are loaded at launch.',
                   style='Help.TLabel').grid(row=1, column=0, columnspan=2, sticky=tk.W, pady=(2, 0))
         engines_frame.columnconfigure(1, weight=1)
 
@@ -842,12 +842,14 @@ class ConfigGUI:
             return '(invalid section)'
         if descriptor.unified:
             return f'unified: {descriptor.unified}'
+        extra = f' (aligned by {descriptor.aligner})' if getattr(descriptor, 'aligner', None) else ''
+        extra += f' (masked by {descriptor.masker})' if getattr(descriptor, 'masker', None) else ''
         if descriptor.region_detector:
             detector_part = descriptor.detector or '?'
             recognizer_part = descriptor.recognizer or '?'
-            return f'{descriptor.region_detector} → {detector_part} + {recognizer_part}'
+            return f'{descriptor.region_detector} → {detector_part} + {recognizer_part}{extra}'
         if descriptor.detector:
-            return f'{descriptor.detector} + {descriptor.recognizer}'
+            return f'{descriptor.detector} + {descriptor.recognizer}{extra}'
         if descriptor.recognizer:
             return f'{descriptor.recognizer} (whole image)'
         return '(invalid section)'
@@ -862,6 +864,10 @@ class ConfigGUI:
             entries.append(('detector', descriptor.detector, AVAILABLE_DETECTORS[descriptor.detector]))
         if descriptor.recognizer and descriptor.recognizer in AVAILABLE_RECOGNIZERS:
             entries.append(('recognizer', descriptor.recognizer, AVAILABLE_RECOGNIZERS[descriptor.recognizer]))
+        if getattr(descriptor, 'aligner', None) in AVAILABLE_RECOGNIZERS:
+            entries.append(('aligner', descriptor.aligner, AVAILABLE_RECOGNIZERS[descriptor.aligner]))
+        if getattr(descriptor, 'masker', None) in AVAILABLE_MASKERS:
+            entries.append(('masker', descriptor.masker, AVAILABLE_MASKERS[descriptor.masker]))
         if descriptor.unified and descriptor.unified in AVAILABLE_UNIFIED:
             entries.append(('unified', descriptor.unified, AVAILABLE_UNIFIED[descriptor.unified]))
         return entries
@@ -885,6 +891,7 @@ class ConfigGUI:
         else:
             capabilities = OcrPipeline._merged_capabilities(None, None)
 
+        capabilities.masks |= 'masker' in classes_by_role
         languages = self._pipeline_languages(descriptor)
         local = all(engine_class.local for _, _, engine_class in engines) if engines else True
         threading = all(engine_class.threading_support for _, _, engine_class in engines) if engines else True

@@ -98,9 +98,20 @@ jobs:
         # the actions/setup-python action also sets up pip dependency caching,
         # while installing Python directly like this does not.
         name: "Setup Python via Homebrew"
+        if: ${{ !endsWith( inputs.runner, '-intel' ) }}
         run: |-
           brew install --overwrite python@${{ inputs.python }}
           brew install --overwrite python-tk@${{ inputs.python }}
+      -
+        # Homebrew no longer provides prebuilt packages for Intel Macs.
+        # https://github.com/actions/setup-python/releases/tag/v6.2.0
+        name: "Setup Python via actions/setup-python for Intel Macs"
+        if: ${{ endsWith( inputs.runner, '-intel' ) }}
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405
+        with:
+          python-version: ${{ inputs.python }}
+          # Make caching explicit
+          cache: pip
       -
         name: "Create venv"
         run: |-

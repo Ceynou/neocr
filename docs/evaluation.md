@@ -281,3 +281,21 @@ small dropped dialogue that v0.3 reads. `detector.model_path` still loads them.
 Around the new defaults (unclip 2.35-2.8, box .5-.6) lines stay at 91-98 and regions
 at 112-128. Charspot blocks are unchanged (137 to 136 lines, 125 to 124 regions);
 without AnimeText lines go from 98 to 102 and regions from 264 to 260.
+
+### Charspot Without A Line Detector
+
+With a region detector, the lines of `manga_ocr_charspot` now come from its own
+characters and reading order. Same twelve pages, AnimeText m@640 on the CPU
+(errors of 1,106 characters; seconds for all pages):
+
+| Pipeline | Line errors | Region errors | Time |
+|---|---|---|---|
+| AnimeText + PP-OCRv6 pair | 94 (0.085) | 112 (0.101) | 10.2 s |
+| AnimeText + charspot base | 140 (0.127) | 140 (0.127) | 16.4 s |
+| AnimeText + charspot small | 155 (0.140) | 162 (0.146) | 12.8 s |
+| AnimeText + charspot nano | 184 (0.166) | 185 (0.167) | 9.8 s |
+| AnimeText + PP-OCRv6 lines + charspot base, blocks | 135 (0.122) | 124 (0.112) | 21.4 s |
+
+The settings of the PP-OCRv6 pair were tuned on these pages; charspot's were not.
+Text AnimeText misses cannot be read without a line detector: 48 characters of
+balloons, against 21 with one.

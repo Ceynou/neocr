@@ -15,6 +15,7 @@ https://github.com/muscgab/manga-ocr-charspot
 
 import json
 import math
+from pathlib import Path
 
 import numpy as np
 from PIL import Image
@@ -25,14 +26,19 @@ from ...pipeline.base import BaseRecognizer, Choice, Param, resolve_params
 from ...pipeline.data_types import BoundingBox, EngineCapabilities, OcrTextResult, RecognitionData, Symbol
 
 
-CHARSPOT_REPO = 'muscgab/manga-ocr-charspot'
-CHARSPOT_REVISION = '2727722459d7878ea17440ca8e47612179ba47cc'
-EXPORTS = {'base': ('fp32', 'fast', 'q8', 'q8_fast'), 'small': ('fp32', 'fast', 'q8', 'q8_fast'),
-           'nano': ('fp32', 'q8', 'gpu')}
+# variant: (repository, pinned revision, exports). In small and nano `model.onnx` is the
+# original export, kept by the author for older integrations; fp32 is their current one.
+RELEASES = {
+    'base': ('muscgab/manga-ocr-charspot-base', '7c923948cd77515fdec9c09c1d11d77ca318ac2c',
+             {'fp32': 'model.onnx', 'fast': 'model_fast.onnx', 'q8': 'model_q8.onnx', 'q8_fast': 'model_q8_fast.onnx'}),
+    'small': ('muscgab/manga-ocr-charspot-small', '85352d26aab9e8ab3946291166e520d37b279722',
+              {'fp32': 'model_fp32.onnx', 'fast': 'model_fast.onnx', 'q8': 'model_q8.onnx', 'q8_fast': 'model_q8_fast.onnx'}),
+    'nano': ('muscgab/manga-ocr-charspot-nano', '0a47505615a42ae600ce4eceac8622d3b635f05d',
+             {'fp32': 'model_fp32.onnx', 'q8': 'model_q8.onnx', 'gpu': 'model_gpu.onnx'}),
+}
 CHARSPOT_FAMILY = ModelFamily('manga_ocr_charspot', [
-    ModelSpec(f'{variant}/model{"" if export == "fp32" else "_" + export}.onnx', repo_id=CHARSPOT_REPO,
-              revision=CHARSPOT_REVISION, variant=variant, backend='onnx', precision=export)
-    for variant, exports in EXPORTS.items() for export in exports
+    ModelSpec(filename, repo_id=repo, revision=revision, variant=variant, backend='onnx', precision=export)
+    for variant, (repo, revision, exports) in RELEASES.items() for export, filename in exports.items()
 ])
 CELL = 16
 BUDGETS = {'base': 256, 'small': 256, 'nano': 196}
@@ -75,10 +81,11 @@ class MangaOcrCharspotRecognizer(BaseRecognizer):
     languages = ['ja']
     threading_support = True
     capabilities = EngineCapabilities(symbols=True, symbol_bounding_boxes=True, recognition_confidence=True,
-                                      regions=True, orientation=True)
+                                      regions=True, orientation=True, reading_order=True)
     _family_for_payload = CHARSPOT_FAMILY
-    # Trained on tight AnimeText text-block crops; ruby is removed inside the model. Its
-    # character boxes place block text on the detected lines, so blocks lose no line geometry.
+    # Trained on tight AnimeText text-block crops; ruby is removed inside the model. With a
+    # region detector its ordered characters give the lines themselves; with a line detector
+    # they place block text on the detected lines.
     RECOMMENDED_PROCESSING = {'crop_padding_mode': 'none', 'reorder_text': False, 'recognition_unit': 'block'}
     PARAMS = [
         Param('variant', choices=Choice(['base', 'small', 'nano']), default='base',
@@ -87,7 +94,7 @@ class MangaOcrCharspotRecognizer(BaseRecognizer):
               help='Published export. fp32 is the reference. fast (base, small) adds a quick first pass: sooner on x86 CPUs, slightly less accurate on hard crops. q8 and q8_fast suit ARM64 and are slower on x86 without VNNI. gpu exists for nano on CUDA.'),
         Param('num_threads', int, 0, min=0, max=64, help='CPU threads, shared by the crops read side by side; 0 uses every physical core.'),
         Param('device', str, 'cpu', help='ONNX execution provider: cpu, cuda or auto.'),
-        Param('model_path', str, None, help='Local copy of the repository (base/, small/ and nano/ with their ONNX files and vocab.json).'),
+        Param('model_path', str, None, help='Local copy of the variant\'s repository (its ONNX files and vocab.json), or a folder holding it as base/, small/ or nano/.'),
     ]
 
     def __init__(self, config=None):
@@ -95,10 +102,16 @@ class MangaOcrCharspotRecognizer(BaseRecognizer):
         variant = self.params['variant']
         self.budget = BUDGETS[variant]
         self.pool = CropPool(self.name, self.params['num_threads'])
-        self.session = onnx_session(resolve_family(CHARSPOT_FAMILY, self.name, self.params), self.params,
+        source = dict(self.params)
+        local = Path(source['model_path']).expanduser() if source['model_path'] else None
+        if local and (local / variant).is_dir():
+            source['model_path'] = str(local / variant)
+        repo, revision, _ = RELEASES[variant]
+        self.session = onnx_session(resolve_family(CHARSPOT_FAMILY, self.name, source), self.params,
                                     intra_threads=min(2, self.pool.workers))
-        vocabulary = resolve_asset(CHARSPOT_REPO, f'{variant}/vocab.json',
-                                   {'revision': CHARSPOT_REVISION, **self.params}, self.name)
+        if local and local.is_file():  # One ONNX file: its vocabulary lies beside it.
+            source['model_path'] = str(local.parent)
+        vocabulary = resolve_asset(repo, 'vocab.json', {'revision': revision, **source}, self.name)
         characters = json.loads(vocabulary.read_text(encoding='utf-8'))['characters']
         if len(characters) > CLASSES:
             raise ValueError('Charspot vocabulary is larger than the classifier')

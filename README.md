@@ -102,9 +102,9 @@ Text detectors and recognizers can be paired, while unified engines use a full-i
 - meiki.text.recognition (`meiki`) - Character-level recognition with bounding boxes; vertical model included. → install with `pip install "neocr[meiki]"`
 - `ppocr_v6_rec`: Kellenok's Japanese/Chinese line recognizer (v0.3 by default), with CTC confidence; reads under 0.5 are hidden by default, as in PaddleOCR. The most accurate line reader on the local ground truth and the fastest. Install with `pip install "neocr[ppocr-v6]"`.
 - [PaddleOCR-VL 1.8 manga](https://huggingface.co/sorryhyun/paddleocr-vl-1.8-manga-ft) (`paddleocr_vl_manga`) - sorryhyun's manga/SFX reader for Japanese, Korean and Chinese. Much heavier than the other crop readers. → install with `pip install "neocr[paddleocr-vl-manga]"`
-- [manga-ocr-charspot](https://huggingface.co/muscgab/manga-ocr-charspot) (`manga_ocr_charspot`) - Japanese text-box reader by character detection: per-character boxes and scores, learned reading order, ruby removed by the model, no decoder. `variant = base` (default), `small` or `nano`. Its character boxes also make it the `aligner` for block recognition. → install with `pip install "neocr[manga-ocr-charspot]"`
+- [manga-ocr-charspot](https://huggingface.co/muscgab/manga-ocr-charspot-base) (`manga_ocr_charspot`) - Japanese text-box reader by character detection: per-character boxes and scores, learned reading order, ruby removed by the model, no decoder. `variant = base` (default), `small` or `nano`. It needs no line detector: pair it with `animetext` and its characters give the lines. Its character boxes also make it the `aligner` for block recognition. → install with `pip install "neocr[manga-ocr-charspot]"`
 - [manga-ocr-ar](https://huggingface.co/muscgab/manga-ocr-ar-experimental) (`manga_ocr_ar`) - experimental autoregressive Japanese text-box reader, branch `ns3-98k`. → install with `pip install "neocr[manga-ocr-ar]"`
-- AR emits the AnimeText-OCR placeholder sentence for crops without text; it is returned as no text by default (`drop_placeholder`). The muscgab models' weights are for non-commercial use; see their cards.
+- AR emits the AnimeText-OCR placeholder sentence for crops without text; it is returned as no text by default (`drop_placeholder`). The weights of `manga_ocr_ar` and `manga_text_mask` are for non-commercial use; see their cards.
 
 ### Text masks (optional third stage)
 - [manga-text-mask-birefnet](https://huggingface.co/muscgab/manga-text-mask-birefnet) (`manga_text_mask`) - Text pixels of each crop, set as `masker` of a pipeline. The mask is exported with the layout; `mask_crops = true` also hides the artwork from the recognizer, which did not improve accuracy on the local ground truth. → install with `pip install "neocr[manga-text-mask]"`
@@ -131,6 +131,9 @@ with an error. Timings are in [docs/evaluation.md](docs/evaluation.md).
 - OCRSpace - You need to specify an api key in the config file. → Terminal key: `o`
 
 ## Pipeline Configuration
+
+`manga_ocr_charspot` finds the characters of a whole text box and their order, so with a
+region detector (`detector = animetext`) the lines of each balloon come from its characters.
 
 Any detector pairs with any recognizer; a pipeline is either a pair, a
 unified engine, or a cascade (`region_detector` + `detector` +

@@ -5,7 +5,7 @@ import numpy as np
 from PIL import Image
 
 from neocr.pipeline.alignment import (
-    character_lines, monotonic_assignment, proportional_counts, reading_order, transfer_boxes,
+    character_lines, monotonic_assignment, proportional_counts, reading_lines, reading_order, transfer_boxes,
 )
 from neocr.pipeline.data_types import BoundingBox, EngineCapabilities, OcrTextResult, RecognitionData, Symbol
 from neocr.pipeline.geometry import upright_quad
@@ -227,6 +227,52 @@ class BlockRecognitionTests(unittest.TestCase):
         result = self.pipeline(recognizer, recognition_unit='line').run(Image.new('RGB', (100, 100), 'white'))
         self.assertEqual(len(recognizer.crops), 4)
         self.assertEqual(sorted(len(p.lines) for p in result.paragraphs), [1, 3])
+
+
+class CharacterLineTests(unittest.TestCase):
+    """Lines made from the characters of a reader that needs no line detector."""
+
+    @staticmethod
+    def symbols(*places):
+        return [Symbol(text, BoundingBox(x, y, w, h), confidence=.9) for text, x, y, w, h in places]
+
+    def test_columns_and_rows_split_where_the_order_turns(self):
+        columns = self.symbols(('A', 50, 10, 10, 10), ('B', 51, 22, 10, 10), ('C', 35, 10, 10, 10), ('D', 35, 22, 10, 10))
+        self.assertEqual([''.join(s.text for s in line) for line in reading_lines(columns, True)], ['AB', 'CD'])
+        rows = self.symbols(('A', 10, 10, 10, 10), ('B', 22, 11, 10, 10), ('C', 10, 25, 10, 10))
+        self.assertEqual([''.join(s.text for s in line) for line in reading_lines(rows, False)], ['AB', 'C'])
+
+    def test_a_slanted_column_and_side_by_side_digits_stay_whole(self):
+        slant = self.symbols(*((str(i), 50 + 4 * i, 10 + 11 * i, 10, 10) for i in range(6)))
+        self.assertEqual(len(reading_lines(slant, True)), 1)
+        digits = self.symbols(('8', 50, 10, 10, 10), ('1', 47, 22, 5, 10), ('2', 53, 22, 5, 10), ('9', 50, 34, 10, 10))
+        self.assertEqual(len(reading_lines(digits, True)), 1)
+        self.assertEqual(reading_lines([], True), [])
+
+    def test_a_region_detector_and_an_ordering_reader_give_lines(self):
+        symbols = self.symbols(('A', 45, 10, 10, 10), ('B', 45, 22, 10, 10), ('-', 25, 15, 2, 20))
+        reader = Recognizer([])
+        reader.capabilities = EngineCapabilities(symbols=True, symbol_bounding_boxes=True, reading_order=True)
+        reader.recognize_texts = lambda image, crops: OcrTextResult(
+            [RecognitionData('AB-', symbols=symbols, is_vertical=True) for _ in crops])
+        region = Detector([detection((20, 20, 80, 80))])
+        region.detection_granularity = 'region'
+        result = OcrPipeline(detector=region, recognizer=reader,
+                             settings=merge_settings(pipeline_layer={'crop_padding_mode': 'none'})).run(
+                                 Image.new('RGB', (100, 100), 'white'))
+        self.assertTrue(result.engine_capabilities.line_bounding_boxes)
+        paragraph, = result.paragraphs
+        self.assertEqual([line.text for line in paragraph.lines], ['AB', '-'])
+        self.assertEqual({line.granularity for line in paragraph.lines}, {'line'})
+        self.assertEqual({line.writing_direction for line in paragraph.lines}, {'TOP_TO_BOTTOM'})
+        first, dash = (line.bounding_box for line in paragraph.lines)
+        np.testing.assert_allclose((first.left, first.top, first.right, first.bottom), (.6, .25, .7, .47))
+        self.assertAlmostEqual(dash.width, .10)  # A lone dash gets the width of a glyph.
+        self.assertEqual(result.layout_regions[0].metadata['raw_text'], 'AB-')
+
+        reader.capabilities = EngineCapabilities(symbols=True, symbol_bounding_boxes=True)
+        result = OcrPipeline(detector=region, recognizer=reader).run(Image.new('RGB', (100, 100), 'white'))
+        self.assertEqual([line.granularity for line in result.paragraphs[0].lines], ['region'])
 
 
 if __name__ == '__main__':

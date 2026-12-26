@@ -87,6 +87,25 @@ def character_lines(points, polygons, thicknesses, order):
     return [order[j] for j in monotonic_assignment(cost)]
 
 
+def reading_lines(symbols, vertical):
+    """Split symbols already in reading order into columns (or rows) -> lists of symbols.
+
+    A new line starts where the order turns back along the writing direction or steps
+    sideways by most of a glyph. Neighbours are compared, so slanted and curved lines hold."""
+    if not symbols:
+        return []
+    size = max(float(np.median([max(s.bounding_box.width, s.bounding_box.height) for s in symbols])), 1e-6)
+    lines = [[symbols[0]]]
+    for previous, symbol in zip(symbols, symbols[1:]):
+        dx = (symbol.bounding_box.center_x - previous.bounding_box.center_x) / size
+        dy = (symbol.bounding_box.center_y - previous.bounding_box.center_y) / size
+        forward, sideways = (dy, dx) if vertical else (dx, dy)
+        if forward < -0.5 or abs(sideways) > 0.8:
+            lines.append([])
+        lines[-1].append(symbol)
+    return lines
+
+
 def transfer_boxes(text, reference_text, reference_points):
     """Box centres for `text` from another reading of the same block (an aligner's), by
     character alignment; characters the aligner did not read get None."""

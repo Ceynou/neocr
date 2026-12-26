@@ -28,7 +28,7 @@ from .geometry import (
     area, containment, covered_fraction, intersection, map_local_box, merge_contained, pixel_rect,
     rect_box, restore_box, suppress_contained, transform_points, union_mask, upright_quad,
 )
-from .alignment import capacity, character_lines, proportional_counts, reading_order, transfer_boxes
+from .alignment import capacity, character_lines, proportional_counts, reading_lines, reading_order, transfer_boxes
 from .grouping import frames_join, line_frame, group_lines, is_vertical
 from .postprocessing import process_result
 from .settings import Settings, merge_settings, recommended_processing
@@ -111,6 +111,12 @@ class OcrPipeline:
             raise ValueError('A text mask is made from detected text and requires a detector')
 
     @staticmethod
+    def _orders_symbols(recognizer):
+        """Whether a recognizer finds the characters of a whole text box and their order, and so its lines."""
+        capabilities = getattr(recognizer, 'capabilities', None) or EngineCapabilities()
+        return capabilities.symbol_bounding_boxes and capabilities.reading_order
+
+    @staticmethod
     def _merged_capabilities(detector, recognizer):
         result = deepcopy(getattr(recognizer, 'capabilities', EngineCapabilities()))
         det = getattr(detector, 'capabilities', EngineCapabilities())
@@ -124,6 +130,10 @@ class OcrPipeline:
             result.lines = False
             result.line_bounding_boxes = False
             result.regions = result.region_bounding_boxes = True
+        if OcrPipeline._orders_symbols(recognizer) and (
+                detector is None or getattr(detector, 'detection_granularity', None) == 'region'):
+            result.lines = result.line_bounding_boxes = True
+            result.inferred.append('lines from character reading order')
             result.inferred = list(dict.fromkeys(result.inferred + ['paragraph grouping']))
         elif detector:
             result.lines = det.lines
@@ -509,6 +519,10 @@ class OcrPipeline:
             place = (content.size, original.size, offset)
             for index, (detection, recognized, matrix) in enumerate(zip(detections, recognitions, page.transforms)):
                 if id(detection) not in members:
+                    if detection.metadata.get('granularity') == 'region' and self._orders_symbols(self.recognizer) \
+                            and self._has_boxes(recognized):
+                        self._add_region_lines(groups, layout, index, detection, recognized, matrix, place)
+                        continue
                     self._add_line(groups, layout, index, detection, recognized, matrix, place)
                     continue
                 method, parts = self._align(detection, members[id(detection)], recognized, aligned.get(index), content.size)
@@ -758,6 +772,37 @@ class OcrPipeline:
                                                          is_vertical=block.is_vertical,
                                                          metadata={'alignment': method})))
         return method, parts
+
+    def _add_region_lines(self, groups, layout, index, region, recognized, matrix, place):
+        """Add the lines a recognizer's ordered characters form inside a text region."""
+        size = place[0]
+        group = region.group_id if region.group_id is not None else f'region:{index}'
+        metadata = {**region.metadata, 'granularity': 'line', 'line_source': 'character reading order'}
+        glyph = float(np.median([max(s.bounding_box.width, s.bounding_box.height) for s in recognized.symbols]))
+        for serial, symbols in enumerate(reading_lines(recognized.symbols, recognized.is_vertical)):
+            boxes = [s.bounding_box for s in symbols]
+            x1, y1 = min(b.left for b in boxes), min(b.top for b in boxes)
+            x2, y2 = max(b.right for b in boxes), max(b.bottom for b in boxes)
+            # A line of dashes or dots alone is a hairline: give it the width of the region's glyphs.
+            if recognized.is_vertical and x2 - x1 < glyph / 2:
+                x1, x2 = (x1 + x2 - glyph) / 2, (x1 + x2 + glyph) / 2
+            elif recognized.is_vertical is False and y2 - y1 < glyph / 2:
+                y1, y2 = (y1 + y2 - glyph) / 2, (y1 + y2 + glyph) / 2
+            corners = np.clip(transform_points([[x1, y1], [x2, y1], [x2, y2], [x1, y2]], matrix), 0, size)
+            line = DetectionData(rect_box((*corners.min(axis=0), *corners.max(axis=0)), size),
+                                 polygon=corners.tolist(), confidence=region.confidence, group_id=group,
+                                 metadata=dict(metadata))
+            scores = [s.confidence for s in symbols if s.confidence is not None]
+            part = RecognitionData(''.join(s.text for s in symbols), symbols=symbols,
+                                   confidence=float(np.mean(scores)) if scores else recognized.confidence,
+                                   is_vertical=recognized.is_vertical, metadata=recognized.metadata)
+            before = set(groups)
+            self._add_line(groups, layout, (index, serial), line, part, matrix, place)
+            for key in set(groups) - before:  # Lines of two regions are never one paragraph.
+                groups[key].metadata.setdefault('parent_region_id', region.metadata.get('layout_id') or group)
+        for item in layout:
+            if item.id == region.metadata.get('layout_id'):
+                item.metadata['raw_text'] = recognized.text
 
     def _add_line(self, groups, layout, index, detection, recognized, matrix, place):
         content_size, original_size, offset = place

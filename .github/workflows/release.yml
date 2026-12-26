@@ -51,14 +51,14 @@ name: "Release"
           Whether the package should be published on Test PyPI.
         type: boolean
         required: true
-        default: true
+        default: false
       publish-pypi-prod:
         description: |-
           Whether the package should be published on Production PyPI.
           Requires a successful publish on Test PyPI first.
         type: boolean
         required: true
-        default: true
+        default: false
 
 run-name: "Release ${{ inputs.tag || github.ref_name }}"
 
@@ -141,7 +141,8 @@ jobs:
     name: "Publish package to Test PyPI"
     runs-on: ubuntu-latest
 
-    if: ${{ inputs.publish-pypi-test || github.event_name == 'push' }}
+    # The name neocr on PyPI belongs to another project: never publish on a tag push.
+    if: ${{ inputs.publish-pypi-test }}
     needs:
       - build-sdist-wheel
 
@@ -174,7 +175,8 @@ jobs:
     name: "Publish package to Production PyPI"
     runs-on: ubuntu-latest
 
-    if: ${{ inputs.publish-pypi-prod || github.event_name == 'push' }}
+    # The name neocr on PyPI belongs to another project: never publish on a tag push.
+    if: ${{ inputs.publish-pypi-prod }}
     needs:
       - build-sdist-wheel
       - publish-pypi-test

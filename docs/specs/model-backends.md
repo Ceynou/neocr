@@ -10,7 +10,7 @@ selection are shared.
 | Runtime | Uses |
 |---|---|
 | PyTorch / Transformers | Hayai, PaddleOCR-VL manga, manga-ocr-ar, manga-text-mask |
-| ONNX Runtime | Meiki, PP-OCRv6 manga, Hayai segmentation, AnimeText, manga-ocr-charspot |
+| ONNX Runtime | Meiki, PP-OCRv6 manga, Hayai segmentation, AnimeText, manga RT-DETRv4, manga-ocr-charspot |
 | Ultralytics | AnimeText YOLO (`variant = pt`) |
 | ncnn (Vulkan) | With `backend = ncnn`: AnimeText, Hayai, Hayai segmentation, manga-ocr-ar, PP-OCRv6 |
 

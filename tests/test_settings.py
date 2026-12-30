@@ -11,6 +11,19 @@ class SettingsTests(unittest.TestCase):
         settings = merge_settings({'furigana_filter': True}, [{'furigana_filter': True}])
         self.assertFalse(settings.furigana_filter)
 
+    def test_cascades_split_regions_and_ruby_free_readers_skip_the_ruby_filter(self):
+        from neocr.engines.registry import get_engine_class
+        from neocr.pipeline.settings import recommended_processing
+        lines, regions = get_engine_class('ppocr_v6_det', 'detector'), get_engine_class('animetext', 'detector')
+        by_line, by_balloon = (get_engine_class(name, 'recognizer') for name in ('ppocr_v6_rec', 'manga_ocr_charspot'))
+        values = recommended_processing(lines, by_line, region_detector=regions)
+        self.assertTrue(values['split_regions'] and values['furigana_filter'])
+        self.assertFalse(recommended_processing(lines, by_line)['split_regions'])
+        values = recommended_processing(lines, by_balloon, region_detector=regions)
+        self.assertTrue(values['split_regions'])
+        self.assertFalse(values['furigana_filter'])
+        self.assertEqual(values['recognition_unit'], 'block')
+
     def test_explicit_false_overrides_recommended_true(self):
         settings = merge_settings(recommendations={'normalization_nfkc': True},
                                   pipeline_layer={'normalization_nfkc': False})

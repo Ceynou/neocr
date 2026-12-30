@@ -29,7 +29,7 @@ from .geometry import (
     rect_box, restore_box, suppress_contained, transform_points, union_mask, upright_quad,
 )
 from .alignment import capacity, character_lines, proportional_counts, reading_lines, reading_order, transfer_boxes
-from .grouping import frames_join, line_frame, group_lines, is_vertical
+from .grouping import frames_join, line_frame, group_lines, is_vertical, split_block
 from .postprocessing import process_result
 from .settings import Settings, merge_settings, recommended_processing
 from .utils import contact_pad_boxes, input_to_pil_image, merge_bounding_boxes
@@ -451,13 +451,17 @@ class OcrPipeline:
             detections = [d for d in line_result.detections if self._is_text(self.detector, d)]
             for detection in detections:
                 detection.metadata.setdefault('granularity', getattr(self.detector, 'detection_granularity', 'line'))
-            if settings.join_fragments:
+            if settings.join_fragments and not region_result:
                 detections = self._join_fragments(detections, content.size, settings.fragment_gap)
             if region_result:
                 region_result = self._nested(region_result[0], self.region_detector, content.size, settings)
                 page.layout.extend(self._layout(region_result, self.region_detector.name, 'region', *place))
                 regions = [d for d in region_result.detections if self._is_text(self.region_detector, d)]
                 detections = self._assign(regions, detections, content.size, settings)
+                if settings.join_fragments:  # Now that pieces of different balloons can be told apart.
+                    detections = self._join_fragments(detections, content.size, settings.fragment_gap)
+                if settings.split_regions:
+                    self._split_regions(detections, content.size, settings.split_gap)
             if settings.group_lines and self.region_detector is None:
                 self._group(detections, content.size)
         detections.sort(key=lambda d: (d.reading_order if d.reading_order is not None else math.inf,
@@ -617,7 +621,9 @@ class OcrPipeline:
         while index < len(items):
             first = items[index]
             partner = next((other for other in range(index + 1, len(items))
-                            if joinable(first) and joinable(items[other]) and first.group_id == items[other].group_id
+                            if joinable(first) and joinable(items[other])
+                            and (first.group_id == items[other].group_id
+                                 or first.metadata.get('unassigned') and items[other].metadata.get('unassigned'))
                             and frames_join(frames[index], frames[other], max_gap)), None)
             if partner is None:
                 index += 1
@@ -646,6 +652,32 @@ class OcrPipeline:
             frames[index] = line_frame(quad(items[index]))
             index = 0  # The grown line may now reach an earlier piece.
         return items
+
+    @staticmethod
+    def _split_regions(detections, size, max_gap):
+        """Separate the balloons that share one text region, and gather the lines outside every region into blocks."""
+        groups = {}
+        for detection in detections:
+            if detection.metadata.get('granularity') == 'line' and detection.line_id is None \
+                    and detection.metadata.get('subgroup') is None:
+                key = 'outside' if detection.metadata.get('unassigned') else detection.group_id
+                groups.setdefault(key, []).append(detection)
+        fresh = max((d.group_id for d in detections if d.group_id is not None), default=-1) + 1
+        for key, lines in groups.items():
+            if len(lines) < 2:
+                continue
+            polygons = []
+            for line in lines:
+                x1, y1, x2, y2 = pixel_rect(line, size)
+                polygon = line.metadata.get('text_polygon') or line.polygon
+                polygons.append(polygon if polygon and len(polygon) == 4 else [[x1, y1], [x2, y1], [x2, y2], [x1, y2]])
+            blocks = split_block(polygons, max_gap)
+            for block in sorted(set(blocks))[0 if key == 'outside' else 1:]:
+                for line, number in zip(lines, blocks):
+                    if number == block:
+                        line.group_id = fresh
+                        line.metadata['grouping'] = 'geometry'
+                fresh += 1
 
     @staticmethod
     def _group(detections, size):

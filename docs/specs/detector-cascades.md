@@ -48,8 +48,10 @@ suppression at all collapses precision to about 0.1; see the evaluation notes.
 
 ## Line Grouping And Block Recognition
 
-`join_fragments` runs first, on line-detector output: it merges pieces of one
-line that the detector split at a long dash, a wide space or a panel border.
+`join_fragments` runs on line-detector output, after lines are assigned to
+regions when there is a region stage: only pieces in one region, or outside
+every region, are joined, so lines of neighbouring balloons are not glued
+together. It merges pieces of one line that the detector split at a long dash, a wide space or a panel border.
 Measured along the axis of the more elongated piece, the other must run the
 same way (unless it is a single square glyph), be centred on that axis within
 a tenth of the thickness, be at most 1.35 times thicker or thinner, and lie at
@@ -68,6 +70,19 @@ the glyphs, as Chimahon's OCR engines return: a detector whose boxes carry a
 crop margin reports the glyphs' own extent as `text_polygon` metadata
 (PP-OCRv6: its contour expanded at the card's unclip 1.4), and grouping uses
 that. Joined fragments merge their text extents too.
+
+`split_regions` (recommended when a region detector and a line detector are
+combined) separates balloons that the region detector returned as one region,
+and gathers the lines outside every region into blocks. Two lines belong
+together when, measured along the longer one, they run within 15 degrees of
+each other, are at most 2.2 times thicker or thinner, share half the length of
+the shorter one, lie at most `split_gap` (0.9) thicknesses apart and start, end
+or are centred within 1.6 thicknesses. Lines of similar size whose boxes
+overlap, pieces of one line up to 0.6 thicknesses apart and thin lines hugging
+a thicker one (ruby) stay together too. Blocks are the connected components.
+Like grouping, it uses `text_polygon`. Both parts keep `parent_region_id`, so
+the ruby filter still compares their lines. Joined lobes of one balloon come
+out as two blocks when their columns are staggered.
 
 `recognition_unit = block` reads each block of two or more logical lines as
 one crop: the union rectangle of its lines, with pixels farther than a quarter
@@ -98,7 +113,10 @@ Ruby filtering follows Chimahon's hybrid filter (PR #41): a kanji-free line
 containing kana (Latin only beside katakana) whose thickness is at most 0.75
 of a kanji line's, lying within 30% of that line's thickness to its right
 (vertical body) or above it (horizontal body). Lines in different known
-containers are never compared. Filtered elements remain in layout diagnostics
+containers are never compared. The filter also hides some dialogue: short kana
+columns beside kanji (`おれも`, `わよー`). It removes far more ruby than that, but
+a reader that leaves ruby out by itself recommends `furigana_filter = False`
+(charspot), and then it stays off. Filtered elements remain in layout diagnostics
 with a reason and raw transcription.
 
 ## Output

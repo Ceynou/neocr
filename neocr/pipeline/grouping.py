@@ -116,6 +116,53 @@ def frames_join(first, second, max_gap):
     return max(along.min() - length / 2, -length / 2 - along.max()) <= max_gap * widest
 
 
+# Limits of `same_block`, chosen on training volumes of Manga109-s (docs/evaluation.md).
+BLOCK_ANGLE, BLOCK_SIZE_RATIO, BLOCK_SHIFT = 15, 2.2, 1.6
+
+
+def same_block(first, second, max_gap):
+    """Whether two lines, given as `line_frame`s that hug the glyphs, belong to one block of text.
+
+    Lines of one balloon run the same way, are of similar size, lie side by side within `max_gap`
+    thicknesses of the thinner one and start, end or are centred together. Ruby only has to hug its
+    line, and two pieces of one line only have to be close.
+    """
+    if first[3] / max(first[4], 1e-9) < second[3] / max(second[4], 1e-9):
+        first, second = second, first
+    _, center, axis, length, thickness = first
+    corners, _, other_axis, other_length, other_thickness = second
+    if other_length > 1.4 * other_thickness and abs(float(axis @ other_axis)) < math.cos(math.radians(BLOCK_ANGLE)):
+        return False
+    along, across = (corners - center) @ axis, (corners - center) @ np.array([-axis[1], axis[0]])
+    start, end, half = along.min(), along.max(), length / 2
+    other_width, offset = across.max() - across.min(), abs(across.max() + across.min()) / 2
+    thin, thick = sorted((max(thickness, 1e-9), max(other_width, 1e-9)))
+    shared = min(half, end) - max(-half, start)
+    if offset < 0.4 * thin:
+        return -shared < 0.6 * thin
+    gap = offset - (thickness + other_width) / 2
+    if gap < 0 < shared and thick <= BLOCK_SIZE_RATIO * thin:
+        return True  # Slanted or curved text: the boxes of neighbouring lines overlap.
+    if shared < 0.5 * min(length, end - start):
+        return False
+    if thin <= 0.75 * thick and gap < 0.3 * thick:
+        return True
+    shift = min(abs(start + half), abs(end - half), abs(start + end) / 2)
+    return thick <= BLOCK_SIZE_RATIO * thin and gap <= max_gap * thin and shift <= BLOCK_SHIFT * thick
+
+
+def split_block(polygons, max_gap):
+    """Cluster the lines of one text region into the blocks it really holds; returns a block index per line."""
+    frames = [line_frame(polygon) for polygon in polygons]
+    block = list(range(len(frames)))
+    for i in range(len(frames)):
+        for j in range(i):
+            if block[i] != block[j] and same_block(frames[i], frames[j], max_gap):
+                old, new = max(block[i], block[j]), min(block[i], block[j])
+                block = [new if b == old else b for b in block]
+    return block
+
+
 def group_lines(rects, vertical_hints=None, polygons=None):
     """Cluster pixel rectangles into blocks; returns one block index per line.
 

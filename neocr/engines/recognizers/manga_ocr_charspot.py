@@ -1,4 +1,4 @@
-"""muscgab manga-ocr-charspot: Japanese text-box OCR by character detection.
+"""muscgab manga-ocr-charspot v2: Japanese text-box OCR by character detection.
 
 There is no text decoder: the network detects every character of a cropped
 text box, classifies it and orders the characters with a small learned
@@ -6,8 +6,9 @@ ordering head (columns, rows, multi-column boxes, curved text). The ONNX
 file holds the whole model after preprocessing (box decoding, NMS, furigana
 removal, reading order), so one call per crop returns per-character boxes,
 heatmap scores, class ids and the order. Preprocessing follows the released
-core.py: aspect-kept PIL bicubic resize into at most 256 (base, small) or 196
-(nano) 16-pixel cells, padded with the median border colour, raw 0-255 RGB.
+core.py: aspect-kept PIL bicubic resize into at most 256 16-pixel cells, padded
+with the median border colour, raw 0-255 RGB. A separate voicing mark follows
+its character in the order and has the same box.
 
 Code and weights Apache-2.0.
 https://github.com/muscgab/manga-ocr-charspot
@@ -26,27 +27,25 @@ from ...pipeline.base import BaseRecognizer, Choice, Param, resolve_params
 from ...pipeline.data_types import BoundingBox, EngineCapabilities, OcrTextResult, RecognitionData, Symbol
 
 
-# variant: (repository, pinned revision, exports). In small and nano `model.onnx` is the
-# original export, kept by the author for older integrations; fp32 is their current one.
+# variant: (repository, pinned revision, exports)
 RELEASES = {
-    'base': ('muscgab/manga-ocr-charspot-base', '7c923948cd77515fdec9c09c1d11d77ca318ac2c',
-             {'fp32': 'model.onnx', 'fast': 'model_fast.onnx', 'q8': 'model_q8.onnx', 'q8_fast': 'model_q8_fast.onnx'}),
-    'small': ('muscgab/manga-ocr-charspot-small', '85352d26aab9e8ab3946291166e520d37b279722',
-              {'fp32': 'model_fp32.onnx', 'fast': 'model_fast.onnx', 'q8': 'model_q8.onnx', 'q8_fast': 'model_q8_fast.onnx'}),
-    'nano': ('muscgab/manga-ocr-charspot-nano', '0a47505615a42ae600ce4eceac8622d3b635f05d',
-             {'fp32': 'model_fp32.onnx', 'q8': 'model_q8.onnx', 'gpu': 'model_gpu.onnx'}),
+    'base': ('muscgab/manga-ocr-charspot-v2-base', '3f3bbaed5d98be333f4b61d39cc83edde42ad571', ('fp32', 'fast')),
+    'small': ('muscgab/manga-ocr-charspot-v2-small', '5ff97a1180b7ba5f3d69ebdb61b145b4be9765f6', ('fp32', 'fast')),
+    'tiny': ('muscgab/manga-ocr-charspot-v2-tiny', 'f564cb2ce7cdda3b6ea28bb2ec9c9a294d5cdcd6', ('fp32', 'fast')),
+    'nano': ('muscgab/manga-ocr-charspot-v2-nano', 'b9cedc1046a389982740636bd3e68370cd9fc3c2', ('fp32',)),
 }
+EXPORTS = {'fp32': 'model.onnx', 'fast': 'model_fast.onnx'}
 CHARSPOT_FAMILY = ModelFamily('manga_ocr_charspot', [
-    ModelSpec(filename, repo_id=repo, revision=revision, variant=variant, backend='onnx', precision=export)
-    for variant, (repo, revision, exports) in RELEASES.items() for export, filename in exports.items()
+    ModelSpec(EXPORTS[export], repo_id=repo, revision=revision, variant=variant, backend='onnx', precision=export)
+    for variant, (repo, revision, exports) in RELEASES.items() for export in exports
 ])
 CELL = 16
-BUDGETS = {'base': 256, 'small': 256, 'nano': 196}
+BUDGET = 256
 CLASSES = 6818  # vocabulary padded to the classifier width; tate-chu-yoko glyphs follow
 COMBOS = [a + b for a in '!?' for b in '!?'] + [a + b + c for a in '!?' for b in '!?' for c in '!?']
 
 
-def grid(height, width, budget):
+def grid(height, width, budget=BUDGET):
     """Largest scale whose grid fits the cell budget. The release searches a 14-pixel grid
     and rescales it to 16-pixel cells."""
     lo, hi = 1e-4, 1000.0
@@ -59,12 +58,14 @@ def grid(height, width, budget):
     return lo * CELL / 14, math.ceil(height * lo / 14), math.ceil(width * lo / 14)
 
 
-def preprocess(image, budget):
+def preprocess(image, budget=BUDGET):
     """-> uint8 (3, H, W) in multiples of 16, and the (x, y) factors back to crop pixels."""
     scale, gh, gw = grid(image.height, image.width, budget)
     rw = max(1, min(gw * CELL, round(image.width * scale)))
     rh = max(1, min(gh * CELL, round(image.height * scale)))
-    small = np.asarray(image.resize((rw, rh), Image.Resampling.BICUBIC), np.uint8)
+    # Horizontal then vertical, as released: Pillow 13 changed the order of a single resize.
+    small = np.asarray(image.resize((rw, image.height), Image.Resampling.BICUBIC)
+                       .resize((rw, rh), Image.Resampling.BICUBIC), np.uint8)
     border = np.concatenate([small[0], small[-1], small[:, 0], small[:, -1]])
     canvas = np.empty((gh * CELL, gw * CELL, 3), np.uint8)
     canvas[:] = np.median(border, axis=0).astype(np.uint8)
@@ -86,21 +87,25 @@ class MangaOcrCharspotRecognizer(BaseRecognizer):
     # Trained on tight AnimeText text-block crops; ruby is removed inside the model. With a
     # region detector its ordered characters give the lines themselves; with a line detector
     # they place block text on the detected lines.
-    RECOMMENDED_PROCESSING = {'crop_padding_mode': 'none', 'reorder_text': False, 'recognition_unit': 'block'}
+    RECOMMENDED_PROCESSING = {'crop_padding_mode': 'none', 'reorder_text': False, 'recognition_unit': 'block',
+                              'furigana_filter': False}
     PARAMS = [
-        Param('variant', choices=Choice(['base', 'small', 'nano']), default='base',
-              help='base (44M) is the most accurate, above all on sound effects and horizontal text; small (11M) is about three times faster; nano (1.7M) about ten times, best for printed text.'),
-        Param('precision', choices=Choice(['fp32', 'fast', 'q8', 'q8_fast', 'gpu']), default='fp32',
-              help='Published export. fp32 is the reference. fast (base, small) adds a quick first pass: sooner on x86 CPUs, slightly less accurate on hard crops. q8 and q8_fast suit ARM64 and are slower on x86 without VNNI. gpu exists for nano on CUDA.'),
+        Param('variant', choices=Choice(['base', 'small', 'tiny', 'nano']), default='base',
+              help='base (47M) is the most accurate; small (10M), tiny (5M) and nano (2M) are faster.'),
+        Param('precision', choices=Choice(['fp32', 'fast']), default='fast',
+              help='Published export. fast adds a quick first pass: about twice as fast on the CPU with the same accuracy, slower on CUDA. nano has fp32 only.'),
         Param('num_threads', int, 0, min=0, max=64, help='CPU threads, shared by the crops read side by side; 0 uses every physical core.'),
         Param('device', str, 'cpu', help='ONNX execution provider: cpu, cuda or auto.'),
-        Param('model_path', str, None, help='Local copy of the variant\'s repository (its ONNX files and vocab.json), or a folder holding it as base/, small/ or nano/.'),
+        Param('model_path', str, None, help='Local copy of the variant\'s repository (its ONNX files and vocab.json), or a folder holding it as base/, small/, tiny/ or nano/.'),
     ]
+
+    @classmethod
+    def parameter_defaults(cls, selection):
+        return {'precision': 'fp32' if selection.get('variant') == 'nano' else 'fast'}
 
     def __init__(self, config=None):
         self.params = resolve_params(type(self), config)
         variant = self.params['variant']
-        self.budget = BUDGETS[variant]
         self.pool = CropPool(self.name, self.params['num_threads'])
         source = dict(self.params)
         local = Path(source['model_path']).expanduser() if source['model_path'] else None
@@ -121,7 +126,7 @@ class MangaOcrCharspotRecognizer(BaseRecognizer):
 
     def read(self, crop):
         """-> (text, symbols in reading order with crop-pixel boxes, mean score, vertical?)"""
-        pixels, (fx, fy) = preprocess(crop.convert('RGB'), self.budget)
+        pixels, (fx, fy) = preprocess(crop.convert('RGB'))
         boxes, scores, ids, order = self.session.run(None, {'img': pixels[None].astype(np.float32)})
         symbols = []
         for k in np.asarray(order).reshape(-1).tolist():

@@ -72,6 +72,10 @@ PROCESSING_OPTIONS = dict([
             'Largest gap between joined pieces, in line thicknesses. A date such as 1月22日 (金) needs about 2.', low=0.0, high=4.0),
     _option('group_lines', 'Detection & Layout', 'Group lines into blocks', False,
             'Cluster line-detector output into blocks by geometry (orientation, thickness, gaps, alignment), following the Chimahon line merger. Lines already grouped by the detector or a region stage keep their grouping.'),
+    _option('split_regions', 'Detection & Layout', 'Split merged text regions', False,
+            'Separate balloons that the region detector returned as one region, by the position, size and direction of their lines, and gather lines outside every region into blocks. Needs a region detector and a line detector.'),
+    _option('split_gap', 'Detection & Layout', 'Largest gap within a block', 0.9,
+            'With Split merged text regions: largest gap between neighbouring lines of one balloon, in thicknesses of the thinner line.', low=0.0, high=4.0),
     _option('recognition_unit', 'Detection & Layout', 'Recognition unit', 'line',
             'Line reads every detected line. Block reads each block of grouped lines as one crop, masked to the union of its lines, which suits text-box readers; the text is then aligned back onto the lines by character boxes (the recognizer\'s or an aligner\'s) or, failing that, by line length.',
             choices=['line', 'block']),
@@ -184,7 +188,11 @@ def recommended_processing(detector=None, recognizer=None, unified=None, region_
         values['language'] = language
     if detector is not None and getattr(detector, 'detection_granularity', 'line') == 'line':
         values['reorder_text'] = True
-        values['furigana_filter'] = values['language'] == 'ja'
+        # A reader that leaves ruby out of its text (furigana_filter False) needs no second filter:
+        # the geometric one also takes short kana columns of dialogue for ruby.
+        reader = getattr(recognizer, 'RECOMMENDED_PROCESSING', {}) or {}
+        values['furigana_filter'] = values['language'] == 'ja' and reader.get('furigana_filter', True)
+        values['split_regions'] = region_detector is not None
         # Detectors without their own blocks: one paragraph per balloon instead of per line.
         capabilities = getattr(detector, 'capabilities', None)
         values['group_lines'] = not (capabilities and capabilities.paragraphs)

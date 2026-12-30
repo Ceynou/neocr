@@ -299,3 +299,178 @@ characters and reading order. Same twelve pages, AnimeText m@640 on the CPU
 The settings of the PP-OCRv6 pair were tuned on these pages; charspot's were not.
 Text AnimeText misses cannot be read without a line detector: 48 characters of
 balloons, against 21 with one.
+
+### Charspot v2 And Layout Models (December 2026)
+
+Twenty-one annotated pages: 97 panels, 101 balloons, 205 text regions, 434 lines.
+Read the scores with their origin in mind: panels and balloons were first drawn by
+`hayai-yolo26l`, regions by AnimeText and line texts by charspot v1 base, then
+corrected by hand. Each score favours the model that made the first draft. Sound
+effects carry no label in the set; 31 were marked for this test. CPU: Ryzen 5 2600.
+
+Charspot, line errors of 2,194 characters on 20 pages (the page of English
+handwriting is left out):
+
+| Model | Annotated regions | AnimeText m regions | Time, 20 pages |
+|---|---|---|---|
+| v1 base | 341 | 319 | 28.5 s |
+| v1 small | 428 | 382 | 8.6 s |
+| v1 nano | 492 | 461 | 1.5 s |
+| **v2 base, fast (default)** | 292 | 325 | 13-16 s |
+| v2 base, fp32 | 292 | 328 | 28 s |
+| v2 small, fast | 318 | 339 | 5 s |
+| v2 tiny, fast | 324 | 342 | 3 s |
+| v2 nano | 389 | 395 | 2.2 s |
+
+Sound effects (31): found as a sound effect at IoU .5, found by a text box of any
+class, and boxes that lie on other text or on artwork:
+
+| Detector | As sound effect | As any text | On other text | On artwork | Time per page |
+|---|---|---|---|---|---|
+| **RT-DETRv4, .35 (`manga_rtdetr`)** | 29 | 31 | 12 | 2 | 3.4 s |
+| RT-DETRv4, .5 | 28 | 30 | 4 | 0 | 3.4 s |
+| Koharu Layout 3 rc | 29 | 31 | 10 | 0 | 24 s, 5.8 GB |
+| Koharu Layout HighRes | 26 | 28 | 15 | 0 | 48 s, 7.5 GB |
+| Moji DEIMv2 | 25 | 25 | 0 | 2 | 1.1 s |
+| Moji RF-DETR | 25 | 25 | 3 | 6 | 0.6 s |
+| Hayai 26l | 23 | 25 | 3 | 1 | 1.1 s |
+| Hayai 26m | 22 | 24 | 7 | 0 | 0.9 s |
+| AnimeText m | no such class | 27 | - | - | 0.4 s |
+
+Text masks, on the ink of text inside white balloons:
+
+| Mask | IoU | Painted off the ink | Characters painted, of 1,800 | Time per page |
+|---|---|---|---|---|
+| **BiRefNet coverage (`manga_text_mask`)** | .676 | 1.5 % | 99.3 % | 5.8 s |
+| BiRefNet glyph | .666 | 1.6 % | 99.2 % | 4.0 s |
+| Bubblewright letters | .593 | 1.8 % | 98.7 % | 2.5 s |
+| Koharu Text SAM | .524 | 2.1 % | 98.3 % | 29.5 s |
+| Koharu Layout 3 rc | .324 | 17.7 % | 92.3 % | with its boxes |
+
+Balloon shapes: `fukidashi-mask`, given the annotated boxes, overlaps the masks of
+`hayai_seg` by 95 % on average. The set has no outlines to score them against; by
+eye fukidashi mostly adds the drawn outline itself. It was not added.
+
+Panels (IoU .75) and balloons (IoU .5), F1 at each card's threshold:
+
+| Detector | Panels | Panels, best threshold | Panels, IoU .9 | Balloons | Time per page |
+|---|---|---|---|---|---|
+| **Hayai 26l (`hayai_seg`, `variant = 26l`)** | .930 | .954 at .4 | .890 | .976 | 1.1 s |
+| Koharu Layout HighRes | .934 | .934 | .853 | .980 | 48 s, 7.5 GB |
+| Hayai 26m (`hayai_seg`, default) | .915 | .920 at .7 | .844 | .990 | 0.9 s |
+| RF-DETR 2XL panel mask | .909 | .914 at .55 | .877 | - | 11 s |
+| RT-DETRv4 (`manga_rtdetr`) | .894 | .919 at .75 | .834 | .985 | 3.4 s |
+| Bubblewright bubbles | - | - | - | .990 | 0.7 s |
+| Moji DEIMv2 | - | - | - | .861 | 1.1 s |
+| Moji RF-DETR | - | - | - | .826 | 0.6 s |
+
+Text regions, read by charspot v2 base (line errors of 2,194 characters, 20 pages).
+The first three rows are whole neocr pipelines, the others use saved boxes:
+
+| Regions from | Errors | Missing | Extra | Detector time per page |
+|---|---|---|---|---|
+| AnimeText m | 328 (.149) | 171 | 34 | 0.4 s |
+| **`manga_rtdetr`** | 351 (.160) | 148 | 47 | 3.4 s |
+| `hayai_seg` 26m | 374 (.170) | 241 | 30 | 0.9 s |
+| Koharu Layout HighRes | 372 (.170) | 191 | 43 | 48 s |
+| Moji RF-DETR | 373 (.170) | 110 | 90 | 0.6 s |
+| Moji DEIMv2 | 377 (.172) | 124 | 94 | 1.1 s |
+| Koharu Layout 3 rc | 406 (.185) | 257 | 35 | 24 s |
+| RT-DETRv4 at its card's .5 | 461 (.210) | - | - | 3.4 s |
+| Hayai 26l | 486 (.222) | 372 | 19 | 1.1 s |
+
+AnimeText remains the default: slightly fewer errors and much faster. `manga_rtdetr`
+is the choice when sound effects must be told from text.
+
+With the PP-OCRv6 pair as line detector and reader, on the same pages: AnimeText 360
+(.164), `manga_rtdetr` 367 (.167). `variant = 26l` with `backend = ncnn` takes 0.34 s
+per page on an RX 580, with 120 boxes instead of 121 on four pages.
+
+On the twelve pages of the earlier tables (1,106 characters) charspot v2 base with
+AnimeText makes 125 line and 133 region errors (v1 base 140 and 140), with
+`manga_rtdetr` 154 and 167; the AnimeText + PP-OCRv6 pair still leads with 94 and 112.
+
+### Manga109-s, Dropped Text And Merged Balloons (December 2026)
+
+[Manga109-s](https://huggingface.co/datasets/hal-utokyo/Manga109-s), release of 2026-05-21:
+87 volumes of double-page scans (1654x1170) with the text and box of every balloon, but no
+lines; sound effects come from its COO annotations. It was used to find why `manga_lines` lost
+text and merged balloons, and to compare with seikai-ocr 2026.12.28.
+
+**Data.** Settings were chosen on one or two random spreads of each of 71 volumes. The scores
+below are from the other 16: the validation and test volumes of the public split of
+`mayocream/manga109-segmentation`. seikai says that it trained on "the train split only",
+most likely this one, without naming it. The PP-OCRv6 card lists Manga109-s as training data
+without saying which volumes, so its scores may be optimistic. Charspot v2 lists AnimeText-OCR
+and private manga. The two faults were first noticed on the 16 volumes; no setting was chosen there.
+
+**Scores.** *Letters CER* is the error rate of the text inside each annotated balloon,
+whatever the grouping, without punctuation: Manga109 writes `・・・` and `......` where
+readers write `…`. *Exact* is the share of balloons without such an error. *Region CER* is
+the strict one of `neocr.benchmark`, without regions on sound effects; its second value also
+leaves out text that Manga109 does not label (page numbers, chapter titles, signs), which
+otherwise counts as an error even when it is read correctly. Seconds are per spread, one
+process on a Ryzen 5 2600, over ten spreads.
+
+320 spreads of the 16 volumes, 4,986 balloons:
+
+| Pipeline | Letters CER | CER with punctuation | Exact | Region CER, all / labelled text | Time |
+|---|---|---|---|---|---|
+| `manga_lines` before | 0.052 | 0.094 | 84.0 % | 0.292 / 0.191 | 1.1 s |
+| `manga_lines` | 0.037 | 0.080 | 86.6 % | 0.199 / 0.103 | 1.1 s |
+| **`manga_blocks`** (charspot v2 base) | **0.018** | 0.074 | **91.1 %** | 0.206 / **0.097** | 2.4 s |
+| seikai-ocr `balanced` | 0.024 | **0.068** | 90.6 % | **0.168** / 0.099 | 1.0 s, RX 580 0.4 s |
+| seikai-ocr `max` | 0.025 | 0.072 | 90.1 % | 0.174 / 0.103 | 2.4 s, RX 580 0.7 s |
+
+Page by page instead of by spread (128 spreads), letters CER is 0.043, 0.030, 0.016 and 0.016
+for the first four rows. The letters CER of `manga_blocks` and seikai `balanced` do not differ
+reliably (95 % interval of the difference -0.015 to +0.000, volumes resampled). seikai is better
+at sound effects (CER 0.45 against 0.51) and faster.
+
+**Causes**, on 71 spreads of the other volumes (letters CER):
+
+| Change | Letters CER | Region CER |
+|---|---|---|
+| `manga_lines` before | 0.0475 | 0.327 |
+| without `join_fragments` | 0.0407 | 0.315 |
+| pieces joined only inside one region (**now**) | 0.0406 | 0.315 |
+| and `split_regions` (**now**) | 0.0398 | 0.194 |
+| without ruby filter | 0.0606 | 0.340 |
+| without confidence cutoff | 0.0477 | 0.337 |
+| AnimeText at 1280 px instead of 640, no joining | 0.0401 | 0.290 |
+| charspot v2 base on blocks, `split_regions` | 0.0223 | 0.208 |
+| and without ruby filter (**`manga_blocks`**) | 0.0205 | 0.207 |
+
+- **Dropped text**: `join_fragments` ran before lines were assigned to regions and glued lines of
+  neighbouring balloons into one crop. The ruby filter hides short kana columns beside kanji
+  (`おれも`, `せんだッ`), but removes much more real ruby; charspot leaves ruby out by itself and
+  does not need it. Most of the rest was the line reader. The confidence cutoff is not a cause.
+- **Merged balloons**: AnimeText returns close balloons as one region. `split_regions` separates
+  them by their lines. Gaps of 0.7 to 1.1 score alike (0.195 to 0.203), as do other limits of
+  the rule.
+- **Reader alone**: on the annotated boxes (614 balloons) charspot v2 base and seikai's best
+  reader both score 0.0084. What remains is text that is not found.
+- **No reliable gain**: detector input of 1920 or 2176 px for spreads (0.0259 to 0.0242 and 0.0267
+  on 142 spreads), box score .4 or .7, unclip 1.8, a confidence cutoff for charspot.
+
+On the twelve pages of `ground_truth/` (errors of 1,106 characters) `manga_lines` still leads:
+
+| Pipeline | Line errors | Region errors | Time |
+|---|---|---|---|
+| `manga_lines` before | 94 (0.085) | 112 (0.101) | 9.6 s |
+| `manga_lines` | 94 (0.085) | 122 (0.110) | 9.5 s |
+| `manga_blocks` | 138 (0.125) | 144 (0.130) | 15.5 s |
+| seikai-ocr `balanced` | 161 (0.146) | 166 (0.150) | - |
+
+Without punctuation, charspot reads these pages better too (letters CER 0.061 against 0.070): it
+writes `……` as `…` and shortens long dashes, which counts here. `split_regions` costs ten region
+errors, mostly joined lobes of one balloon that are annotated as one block. The settings of the
+PP-OCRv6 pair were tuned on these pages.
+
+`manga_blocks` is the default since these measurements. `manga_lines` stays available for speed,
+Chinese, and dots and long dashes as printed.
+
+Manga109: Aizawa et al., "Building a Manga Dataset 'Manga109' with Annotations for Multimedia
+Applications", IEEE MultiMedia 27(2), 2020; Baek et al., "Manga109-v2026: Revisiting Manga109
+Annotations for Modern Manga Understanding", 2026; Baek et al., "COO: Comic Onomatopoeia Dataset
+for Recognizing Arbitrary or Truncated Texts", ECCV 2022.

@@ -77,6 +77,13 @@ class ManagerTests(unittest.TestCase):
             self.assertEqual(builds.call_count, 2)  # Two requests for one pipeline load it once.
         self.assertEqual(set(self.manager.loaded()), {'test_language', 'test_language@en'})
 
+    def test_default_without_configuration_is_the_sample_configuration_default(self):
+        sample = PipelineManager(configuration=Config(config_path=Path(__file__).parents[1] / 'neocr_config.ini'))
+        [shipped], [fallback] = sample.preload_names(), self.manager.preload_names()
+        shipped, fallback = sample.resolve(shipped), self.manager.resolve(fallback)
+        for role in ('region_detector', 'detector', 'recognizer', 'aligner', 'masker', 'unified'):
+            self.assertEqual(getattr(shipped, role), getattr(fallback, role), role)
+
     def test_removed_engines_name_their_replacement(self):
         for name, replacement in (('koharu+ppocr_v6_rec', 'hayai_seg'), ('ctd+manga_ocr', 'ppocr_v6_det'), ('ndlocrlite', 'screenai'), ('easyocr', 'screenai'),
                                   ('ppocr_v6_det+manga_ocr_cpt', 'ppocr_v6_rec'),

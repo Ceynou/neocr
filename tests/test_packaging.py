@@ -11,6 +11,7 @@ class PackagingTests(unittest.TestCase):
             names = set(archive.namelist())
             required = {
                 'neocr/engines/detectors/ppocr_v6.py', 'neocr/engines/detectors/hayai_seg.py',
+                'neocr/engines/detectors/manga_rtdetr.py',
                 'neocr/engines/masks/manga_text_mask.py', 'neocr/engines/recognizers/ppocr_v6.py',
                 'neocr/engines/recognizers/paddleocr_vl_manga.py',
                 'neocr/pipeline_editor.py', 'neocr/pipeline/geometry.py', 'neocr/pipeline/postprocessing.py',

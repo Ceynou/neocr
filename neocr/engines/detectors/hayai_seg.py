@@ -1,8 +1,9 @@
-"""Hayai YOLO26m-seg: manga page layout with instance masks.
+"""Hayai YOLO26-seg: manga page layout with instance masks.
 
 Boxes, scores and pixel masks for text, onomatopoeia, speech bubbles and
-panels, from JustANormalTinkerer/hayai-yolo26m-segmentation-better. The ONNX
-file is a raw export (no NMS): `output0` holds cx, cy, w, h, four class scores
+panels, from JustANormalTinkerer. `variant` 26m (segmentation-better, default) finds
+text and bubbles better, 26l finds panels better (docs/evaluation.md). The ONNX
+files are raw exports (no NMS): `output0` holds cx, cy, w, h, four class scores
 and 32 mask coefficients per anchor in letterboxed pixels, `output1` the mask
 prototypes at a quarter of the input size. Card settings: confidence .25, IoU
 .7, masks at image resolution. No OCR, ruby class or reading order.
@@ -16,20 +17,24 @@ import numpy as np
 from ..backends import network
 from ..models import ModelFamily, ModelSpec
 from ..ncnn_graphs import backend_params
-from ...pipeline.base import BaseDetector, Param, resolve_params
+from ...pipeline.base import BaseDetector, Choice, Param, resolve_params
 from ...pipeline.data_types import DetectionData, EngineCapabilities, ImageProperties, OcrDetectionResult
 from ...pipeline.utils import input_to_pil_image, rectangle_to_bounding_box
 from ._yolo import boxes_to_image, instance_mask, letterbox
 
 
-HAYAI_SEG_FAMILY = ModelFamily('hayai_seg', [ModelSpec(
-    'model.onnx', repo_id='JustANormalTinkerer/hayai-yolo26m-segmentation-better', backend='onnx', precision='fp32')])
+HAYAI_SEG_FAMILY = ModelFamily('hayai_seg', [
+    ModelSpec('model.onnx', repo_id=f'JustANormalTinkerer/{repo}', revision=revision,
+              backend='onnx', precision='fp32', variant=variant)
+    for variant, repo, revision in (
+        ('26m', 'hayai-yolo26m-segmentation-better', 'e541b1388d8c736641f72fba23c8cece5efebab0'),
+        ('26l', 'hayai-yolo26l-segmentation', 'b9e00a9d1f95c408f6f42f2d10949f1c524d2345'))])
 CLASSES = ['text', 'onomatopoeia', 'bubble', 'panel']
 
 
 class HayaiSegDetector(BaseDetector):
     name = 'hayai_seg'
-    readable_name = 'Hayai YOLO26m Segmentation'
+    readable_name = 'Hayai YOLO26 Segmentation'
     config_entry = name
     model_url = 'https://huggingface.co/JustANormalTinkerer/hayai-yolo26m-segmentation-better'
     requirements = ['onnxruntime', 'opencv-python-headless']
@@ -41,6 +46,7 @@ class HayaiSegDetector(BaseDetector):
                                       classes=True, detection_confidence=True, class_labels=CLASSES)
     RECOMMENDED_PROCESSING = {'crop_padding_mode': 'none', 'reorder_text': False, 'furigana_filter': False}
     PARAMS = [
+        Param('variant', choices=Choice(['26m', '26l']), default='26m', help='26m: better text and speech bubbles. 26l: better panels, a little slower.'),
         Param('imgsz', int, 1024, min=128, max=4096, help='Long side of the network input; the model was trained at 1024. Rounded up to a multiple of 32.'),
         Param('conf_threshold', float, .25, min=0.0, max=1.0, help='Minimum confidence for every class without its own threshold (card: 0.25).'),
         Param('threshold_text', float, None, min=0.0, max=1.0, help='Minimum confidence for text regions; empty uses conf_threshold.'),
@@ -66,7 +72,8 @@ class HayaiSegDetector(BaseDetector):
         self.thresholds = np.float32([shared if params[f'threshold_{name}'] is None else params[f'threshold_{name}']
                                       for name in CLASSES])
         self.imgsz = -(-params['imgsz'] // 32) * 32
-        self.network = network(self.name, HAYAI_SEG_FAMILY, params, str(self.imgsz),
+        self.network = network(self.name, HAYAI_SEG_FAMILY, params,
+                               str(self.imgsz) if params['variant'] == '26m' else f"{params['variant']}-{self.imgsz}",
                                [[1, 3, self.imgsz, self.imgsz]], params['num_threads'])
         # A converted graph has one input size; so may a local ONNX file.
         self.square = params['backend'] == 'ncnn' or isinstance(self.network.shape[2], int)

@@ -35,7 +35,7 @@ neocr has been tested on Python 3.11 to 3.14. It can be installed with `pip inst
 neocr
 ```
 
-This default behavior monitors the clipboard for images and writes the active pipeline's output back to the clipboard. New configurations default to JSON; select Text in the pipeline's Output group for plain transcription. The default local PP-OCRv6 pipeline requires its extra and cached weights, or select another configured pipeline explicitly.
+This default behavior monitors the clipboard for images and writes the active pipeline's output back to the clipboard. New configurations default to JSON; select Text in the pipeline's Output group for plain transcription. The default local pipeline (`manga_blocks`: AnimeText, PP-OCRv6 lines, charspot v2) requires its extras, `pip install "neocr[detect-onnx,ppocr-v6,manga-ocr-charspot]"`, and cached weights, or select another configured pipeline explicitly.
 
 ```shell
 neocr_config
@@ -95,14 +95,16 @@ Text detectors and recognizers can be paired, while unified engines use a full-i
 - [meiki.text.detect](https://huggingface.co/rtr46/meiki.text.detect.v0) (`meiki`) - Low-latency text detection tuned for Japanese video games. → install with `pip install "neocr[meiki]"`
 - [AnimeText_yolo](https://huggingface.co/deepghs/AnimeText_yolo) (`animetext`) - YOLO12 text-block detectors, five sizes (n/s/m/l/x). `m` at 640 px is the default: as `region_detector` it halved the block errors of the PP-OCRv6 pair on the local ground truth. → install with `pip install "neocr[detect-onnx]"`, or `pip install "neocr[detect-ultralytics]"` for `variant = pt`
 - `ppocr_v6_det`: Kellenok's manga-tuned PP-OCRv6 tiny line detector (v0.3 by default; `version` selects v0.2 or v0.1). With `ppocr_v6_rec`, and `animetext` as `region_detector`, it reads the 12 annotated pages at a native-line CER of 0.085 (see [docs/evaluation.md](docs/evaluation.md)). Install with `pip install "neocr[ppocr-v6]"`.
-- [Hayai YOLO26m segmentation](https://huggingface.co/JustANormalTinkerer/hayai-yolo26m-segmentation-better) (`hayai_seg`) - Manga page layout with instance masks (text/onomatopoeia/bubble/panel). → install with `pip install "neocr[detect-onnx]"`
+- [Hayai YOLO26 segmentation](https://huggingface.co/JustANormalTinkerer/hayai-yolo26m-segmentation-better) (`hayai_seg`) - Manga page layout with instance masks (text/onomatopoeia/bubble/panel). `variant = 26l` finds panels better, `26m` (default) text and bubbles. → install with `pip install "neocr[detect-onnx]"`
+
+- [Manga RT-DETRv4](https://huggingface.co/tori29umai/rtdetrv4-x-manga109s_v4) (`manga_rtdetr`) - Text, sound effects, bubbles and panels as boxes. The best local detector of sound effects, and the alternative to `animetext` when text must be told from sound effects; about 3 s per page on a CPU. The repository states no licence. → install with `pip install "neocr[detect-onnx]"`
 
 ### Local recognizers (pair with any detector)
 - [Hayai OCR v2.7](https://huggingface.co/JustANormalTinkerer/hayai-ocr-v2.7-supernova) (`hayai`) - Multilingual (ja/zh/ko/en) crop reader that handles vertical text without rotation. → install with `pip install "neocr[hayai]"`
 - meiki.text.recognition (`meiki`) - Character-level recognition with bounding boxes; vertical model included. → install with `pip install "neocr[meiki]"`
 - `ppocr_v6_rec`: Kellenok's Japanese/Chinese line recognizer (v0.3 by default), with CTC confidence; reads under 0.5 are hidden by default, as in PaddleOCR. The most accurate line reader on the local ground truth and the fastest. Install with `pip install "neocr[ppocr-v6]"`.
 - [PaddleOCR-VL 1.8 manga](https://huggingface.co/sorryhyun/paddleocr-vl-1.8-manga-ft) (`paddleocr_vl_manga`) - sorryhyun's manga/SFX reader for Japanese, Korean and Chinese. Much heavier than the other crop readers. → install with `pip install "neocr[paddleocr-vl-manga]"`
-- [manga-ocr-charspot](https://huggingface.co/muscgab/manga-ocr-charspot-base) (`manga_ocr_charspot`) - Japanese text-box reader by character detection: per-character boxes and scores, learned reading order, ruby removed by the model, no decoder. `variant = base` (default), `small` or `nano`. It needs no line detector: pair it with `animetext` and its characters give the lines. Its character boxes also make it the `aligner` for block recognition. → install with `pip install "neocr[manga-ocr-charspot]"`
+- [manga-ocr-charspot v2](https://huggingface.co/muscgab/manga-ocr-charspot-v2-base) (`manga_ocr_charspot`) - Japanese text-box reader by character detection: per-character boxes and scores, learned reading order, ruby removed by the model, no decoder. `variant = base` (default), `small`, `tiny` or `nano`. The most accurate reader of Japanese balloons here, best with `animetext` and `ppocr_v6_det` (pipeline `manga_blocks`). It also works without a line detector: pair it with `animetext` and its characters give the lines. Its character boxes also make it the `aligner` for block recognition. → install with `pip install "neocr[manga-ocr-charspot]"`
 - [manga-ocr-ar](https://huggingface.co/muscgab/manga-ocr-ar-experimental) (`manga_ocr_ar`) - experimental autoregressive Japanese text-box reader, branch `ns3-98k`. → install with `pip install "neocr[manga-ocr-ar]"`
 - AR emits the AnimeText-OCR placeholder sentence for crops without text; it is returned as no text by default (`drop_placeholder`). The weights of `manga_ocr_ar` and `manga_text_mask` are for non-commercial use; see their cards.
 
@@ -135,6 +137,16 @@ with an error. Timings are in [docs/evaluation.md](docs/evaluation.md).
 `manga_ocr_charspot` finds the characters of a whole text box and their order, so with a
 region detector (`detector = animetext`) the lines of each balloon come from its characters.
 
+Two of the shipped pipelines are meant for manga pages:
+
+| Pipeline | Stages | Use it for |
+|---|---|---|
+| `manga_blocks` (default) | AnimeText, PP-OCRv6 lines, charspot v2 base | Accuracy on Japanese: half the misread letters on held-out Manga109-s volumes, about twice the time |
+| `manga_lines` | AnimeText, PP-OCRv6 lines, PP-OCRv6 reader | Speed, Chinese, and dots and long dashes written as printed |
+
+Select the other with `engines = manga_lines`. Both need `pip install "neocr[detect-onnx,ppocr-v6]"`, and
+`manga_blocks` also `manga-ocr-charspot`. The measurements are in [docs/evaluation.md](docs/evaluation.md).
+
 Any detector pairs with any recognizer; a pipeline is either a pair, a
 unified engine, or a cascade (`region_detector` + `detector` +
 `recognizer`, e.g. AnimeText YOLO regions → PP-OCRv6 lines →
@@ -165,14 +177,16 @@ spellings are accepted too: `--set region.nms=true`,
 `--set region.contain_action=keep`.
 
 Line detectors without their own blocks group lines into balloons
-(`group_lines`, a port of Chimahon's line merger), and ruby is filtered with
-Chimahon's hybrid furigana rules. `recognition_unit = block` reads each block
+(`group_lines`, a port of Chimahon's line merger). With a region detector,
+`split_regions` separates balloons that it returned as one region. Ruby is filtered with
+Chimahon's hybrid furigana rules, unless the reader leaves it out by itself (charspot). `recognition_unit = block` reads each block
 once instead of each line, which suits text-box readers, then places the text
 back on the lines: by the recognizer's character boxes, by an `aligner` stage
 (a character-box reader such as `manga_ocr_charspot`), or by line length:
 
 ```ini
-[pipeline.manga_blocks]
+[pipeline.manga_ar]
+region_detector = animetext
 detector = ppocr_v6_det
 recognizer = manga_ocr_ar
 aligner = manga_ocr_charspot

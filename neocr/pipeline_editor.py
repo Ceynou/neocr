@@ -139,6 +139,8 @@ class PipelineDialog:
         if key in ('region_contain_action', 'region_contain_thresh', 'region_nms'):
             return bool(self.classes.get('region_detector')
                         or getattr(detector, 'detection_granularity', 'line') == 'region')
+        if key in ('split_regions', 'split_gap'):
+            return bool(self.classes.get('region_detector') and detector and detector.capabilities.line_bounding_boxes)
         if key.startswith('region_') or key == 'keep_unassigned_lines':
             return bool(self.classes.get('region_detector'))
         if key == 'mask_crops':

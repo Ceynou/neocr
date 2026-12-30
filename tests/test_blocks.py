@@ -9,7 +9,7 @@ from neocr.pipeline.alignment import (
 )
 from neocr.pipeline.data_types import BoundingBox, EngineCapabilities, OcrTextResult, RecognitionData, Symbol
 from neocr.pipeline.geometry import upright_quad
-from neocr.pipeline.grouping import are_fragments, group_lines
+from neocr.pipeline.grouping import are_fragments, group_lines, split_block
 from neocr.pipeline.pipeline import OcrPipeline
 from neocr.pipeline.settings import merge_settings
 
@@ -227,6 +227,70 @@ class BlockRecognitionTests(unittest.TestCase):
         result = self.pipeline(recognizer, recognition_unit='line').run(Image.new('RGB', (100, 100), 'white'))
         self.assertEqual(len(recognizer.crops), 4)
         self.assertEqual(sorted(len(p.lines) for p in result.paragraphs), [1, 3])
+
+
+class SplitBlockTests(unittest.TestCase):
+    @staticmethod
+    def blocks(*polygons):
+        return split_block(polygons, .9)
+
+    def test_columns_of_one_balloon_stay_together(self):
+        self.assertEqual(self.blocks(*[quad(*box) for box in COLUMNS]), [0, 0, 0])
+
+    def test_staggered_and_stacked_balloons_are_separated(self):
+        staggered = [quad(60, 10, 70, 60), quad(47, 45, 57, 98)]
+        self.assertEqual(self.blocks(*staggered), [0, 1])
+        self.assertEqual(self.blocks(quad(40, 10, 50, 40), quad(40, 55, 50, 90)), [0, 1])
+
+    def test_pieces_of_a_line_and_ruby_stay_with_their_block(self):
+        self.assertEqual(self.blocks(quad(40, 10, 50, 40), quad(40, 44, 50, 90)), [0, 0])
+        self.assertEqual(self.blocks(quad(40, 10, 60, 90), quad(61, 40, 69, 60)), [0, 0])
+
+    def test_text_sizes_and_directions_are_not_mixed(self):
+        self.assertEqual(self.blocks(quad(50, 10, 80, 90), quad(30, 10, 40, 90)), [0, 1])
+        self.assertEqual(self.blocks(quad(50, 10, 60, 90), quad(10, 10, 48, 20)), [0, 1])
+
+    def test_slanted_columns_are_compared_along_their_own_direction(self):
+        self.assertEqual(self.blocks(slanted((60, 50), 60, 10, 25), slanted((47.3, 44.1), 60, 10, 25)), [0, 0])
+
+
+    def test_overlapping_lines_of_slanted_text_stay_together(self):
+        # Page 032: a short leaning column that shares less than half its length with its neighbour.
+        self.assertEqual(self.blocks(slanted((71, 78), 62, 29, 11), slanted((65, 113), 51, 29, 15)), [0, 0])
+
+
+class MergedRegionTests(unittest.TestCase):
+    """One region over two balloons: the lines decide."""
+    LEFT, RIGHT = [(20, 50, 30, 95), (8, 50, 18, 90)], [(60, 5, 70, 40), (48, 5, 58, 35)]
+
+    def run_pipeline(self, boxes, texts, regions, **settings):
+        class Regions(Detector):
+            detection_granularity = 'region'
+            capabilities = EngineCapabilities(regions=True, region_bounding_boxes=True)
+        recognizer = Recognizer(texts)
+        layer = {'furigana_filter': False, **settings}
+        result = OcrPipeline(Detector([detection(box) for box in boxes]), recognizer,
+                             region_detector=Regions([detection(box, confidence=.9) for box in regions]),
+                             settings=merge_settings({}, pipeline_layer=layer)).run(Image.new('RGB', (100, 100), 'white'))
+        return result, recognizer
+
+    def test_balloons_sharing_a_region_become_paragraphs(self):
+        boxes = self.LEFT + self.RIGHT
+        merged, _ = self.run_pipeline(boxes, list('abcd'), [(5, 2, 75, 98)])
+        self.assertEqual([len(p.lines) for p in merged.paragraphs], [4])
+        split, _ = self.run_pipeline(boxes, list('abcd'), [(5, 2, 75, 98)], split_regions=True)
+        self.assertEqual(sorted(len(p.lines) for p in split.paragraphs), [2, 2])
+
+    def test_lines_outside_every_region_are_gathered(self):
+        result, _ = self.run_pipeline(self.LEFT + self.RIGHT, list('abcd'), [(45, 2, 75, 45)], split_regions=True)
+        self.assertEqual(sorted(len(p.lines) for p in result.paragraphs), [2, 2])
+
+    def test_pieces_in_different_regions_are_not_joined(self):
+        pieces = [(40, 10, 50, 40), (40, 55, 50, 90)]
+        _, apart = self.run_pipeline(pieces, ['a', 'b'], [(35, 5, 55, 45), (35, 50, 55, 95)], join_fragments=True)
+        self.assertEqual(len(apart.crops), 2)
+        _, joined = self.run_pipeline(pieces, ['a'], [(35, 5, 55, 95)], join_fragments=True)
+        self.assertEqual(len(joined.crops), 1)
 
 
 class CharacterLineTests(unittest.TestCase):

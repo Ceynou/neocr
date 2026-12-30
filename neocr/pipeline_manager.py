@@ -267,7 +267,7 @@ class PipelineManager:
             self._lru.pop(victim, None)
 
     def _default_set(self):
-        return ['ppocr_v6_det+ppocr_v6_rec']
+        return ['animetext+ppocr_v6_det+manga_ocr_charspot']  # manga_blocks of the sample configuration
 
     def preload_names(self):
         names = self.config.get_general('engines') or []

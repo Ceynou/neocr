@@ -76,7 +76,7 @@ class ModelContractTests(unittest.TestCase):
     def test_registry_contains_new_models_not_removed_models(self):
         from neocr.engines.registry import AVAILABLE_DETECTORS, AVAILABLE_MASKERS, AVAILABLE_RECOGNIZERS, AVAILABLE_UNIFIED
         from neocr.pipeline_manager import REMOVED_ENGINES
-        self.assertTrue({'ppocr_v6_det', 'hayai_seg', 'animetext'} <= AVAILABLE_DETECTORS.keys())
+        self.assertTrue({'ppocr_v6_det', 'hayai_seg', 'animetext', 'manga_rtdetr'} <= AVAILABLE_DETECTORS.keys())
         self.assertTrue({'ppocr_v6_rec', 'paddleocr_vl_manga', 'manga_ocr_charspot',
                          'manga_ocr_ar', 'hayai'} <= AVAILABLE_RECOGNIZERS.keys())
         self.assertIn('manga_text_mask', AVAILABLE_MASKERS)
@@ -198,6 +198,11 @@ class CachedModelTests(unittest.TestCase):
             self.assertGreaterEqual(y + ys.min(), box.top * self.image.height - 4)
             self.assertLessEqual(y + ys.max(), box.bottom * self.image.height + 4)
 
+    def test_manga_rtdetr(self):
+        result = self.run_detector('manga_rtdetr')
+        self.assertTrue({'text', 'bubble', 'panel'} <= {d.class_label for d in result.detections})
+        self.assertFalse({'body', 'face'} & {d.class_label for d in result.detections})
+
     def test_text_mask_covers_the_lettering_only(self):
         from neocr.engines.masks.manga_text_mask import MangaTextMask
         dark = np.asarray(self.crop.convert('L')) < 100
@@ -214,7 +219,9 @@ class CachedModelTests(unittest.TestCase):
         self.run_recognizer('hayai', {'max_new_tokens': 32})
 
     def test_muscgab_readers(self):
-        for name, config in (('manga_ocr_charspot', {}), ('manga_ocr_charspot', {'variant': 'nano'}),
+        for name, config in (('manga_ocr_charspot', {}), ('manga_ocr_charspot', {'precision': 'fp32'}),
+                             ('manga_ocr_charspot', {'variant': 'small'}), ('manga_ocr_charspot', {'variant': 'tiny'}),
+                             ('manga_ocr_charspot', {'variant': 'nano'}),
                              ('manga_ocr_ar', {})):
             with self.subTest(name=name, **config):
                 self.assertEqual(self.run_recognizer(name, config), '\u8ab0\u306b\u547d\u3058\u3089\u308c\u305f')

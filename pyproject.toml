@@ -97,7 +97,7 @@ detect-ultralytics = [
     "ultralytics>=8.4.43"
 ]
 
-# hayai_seg, and AnimeText's ONNX variant without Ultralytics
+# hayai_seg, manga_rtdetr, and AnimeText's ONNX variant without Ultralytics
 detect-onnx = [
     "onnxruntime",
     "opencv-python-headless"
